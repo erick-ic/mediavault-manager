@@ -1,0 +1,311 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type {
+  ChangeBatchDetail,
+  CipherDiffType,
+  CreateChangeBatchResult
+} from '../../../shared/types';
+import { sha256File } from '../security/crypto';
+import { safeLog } from '../security/logger';
+import type { VaultDatabase } from '../storage/database';
+import { inspectVaultStatus } from '../vault/vaultManager';
+import { matchAndSaveCipherMappings } from './cipherMatcher';
+import { shouldIgnoreEntry } from './mediaProcessor';
+
+interface ScannedCipherFile {
+  fullPath: string;
+  cipherRelPath: string;
+  fileSize: number;
+  mtimeMs: number;
+  isCriticalMeta: boolean;
+}
+
+const CRITICAL_META_NAMES = new Set([
+  'vault.cryptomator',
+  'masterkey.cryptomator',
+  'dir.c9r',
+  'dirid.c9r'
+]);
+
+function isCriticalCipherMeta(relPath: string): boolean {
+  const base = path.posix.basename(relPath);
+  if (CRITICAL_META_NAMES.has(base)) return true;
+  if (base.endsWith('.cryptomator')) return true;
+  return false;
+}
+
+export async function generateCipherChangeBatch(
+  db: VaultDatabase,
+  vaultId: string,
+  options?: { allowUnlocked?: boolean; concurrency?: number }
+): Promise<CreateChangeBatchResult> {
+  const vault = db.getVault(vaultId);
+  if (!vault) {
+    throw new Error('保险库不存在');
+  }
+
+  const status = inspectVaultStatus(vault);
+  if (!status.cipherRootExists) {
+    throw new Error('找不到底层加密仓库目录，请检查保险库路径配置');
+  }
+
+  // Quiescent gate: enforce locked state by default so cipher files are consistent
+  if (status.lockState === 'unlocked' && !options?.allowUnlocked) {
+    return {
+      batch: null,
+      noChanges: false,
+      blockedBecauseUnlocked: true,
+      message: '保险库当前处于解锁状态。为避免写入未落盘导致密文不一致，建议先在 Cryptomator 中锁定保险库后再生成加密变更批次。'
+    };
+  }
+
+  const discovered: ScannedCipherFile[] = [];
+  await walkCipherDir(vault.cipherRootPath, vault.cipherRootPath, discovered);
+
+  const baseSnap = db.getLatestConfirmedSnapshot(vaultId);
+  const baseMap = baseSnap ? db.getSnapshotEntriesMap(baseSnap.id) : new Map();
+
+  // Compute hashes with bounded concurrency; reuse baseline SHA-256 when (size, mtime) unchanged
+  const concurrency = options?.concurrency ?? 4;
+  const entries: Array<{
+    cipherRelPath: string;
+    fileSize: number;
+    mtimeMs: number;
+    cipherSha256: string;
+    isCriticalMeta: boolean;
+  }> = new Array(discovered.length);
+
+  let cursor = 0;
+  const worker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= discovered.length) break;
+
+      const file = discovered[idx];
+      const baseEntry = baseMap.get(file.cipherRelPath);
+      let cipherSha256: string;
+
+      if (
+        baseEntry &&
+        baseEntry.fileSize === file.fileSize &&
+        Math.abs(baseEntry.mtimeMs - file.mtimeMs) < 2
+      ) {
+        cipherSha256 = baseEntry.cipherSha256;
+      } else {
+        cipherSha256 = await sha256File(file.fullPath);
+      }
+
+      entries[idx] = {
+        cipherRelPath: file.cipherRelPath,
+        fileSize: file.fileSize,
+        mtimeMs: file.mtimeMs,
+        cipherSha256,
+        isCriticalMeta: file.isCriticalMeta
+      };
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, discovered.length)) }, () => worker())
+  );
+
+  // Compute cipher diffs relative to last confirmed baseline
+  const diffs: Array<{
+    cipherRelPath: string;
+    diffType: CipherDiffType;
+    fileSize: number;
+    cipherSha256: string | null;
+    isCriticalMeta: boolean;
+  }> = [];
+
+  const currentPathSet = new Set<string>();
+  for (const e of entries) {
+    currentPathSet.add(e.cipherRelPath);
+    const prev = baseMap.get(e.cipherRelPath);
+    if (!prev) {
+      diffs.push({
+        cipherRelPath: e.cipherRelPath,
+        diffType: 'added',
+        fileSize: e.fileSize,
+        cipherSha256: e.cipherSha256,
+        isCriticalMeta: e.isCriticalMeta
+      });
+    } else if (prev.cipherSha256 !== e.cipherSha256 || prev.fileSize !== e.fileSize) {
+      diffs.push({
+        cipherRelPath: e.cipherRelPath,
+        diffType: 'modified',
+        fileSize: e.fileSize,
+        cipherSha256: e.cipherSha256,
+        isCriticalMeta: e.isCriticalMeta
+      });
+    }
+  }
+
+  for (const [relPath, prev] of baseMap.entries()) {
+    if (!currentPathSet.has(relPath)) {
+      diffs.push({
+        cipherRelPath: relPath,
+        diffType: 'deleted',
+        fileSize: prev.fileSize,
+        cipherSha256: prev.cipherSha256,
+        isCriticalMeta: prev.isCriticalMeta
+      });
+    }
+  }
+
+  // Automatically refresh single-file media <-> cipher mappings using exact Cryptomator size formula
+  matchAndSaveCipherMappings(
+    db,
+    vaultId,
+    entries.map((e) => ({
+      cipherRelPath: e.cipherRelPath,
+      fileSize: e.fileSize,
+      mtimeMs: e.mtimeMs,
+      cipherSha256: e.cipherSha256
+    }))
+  );
+
+  // Prevent creating duplicate/overlapping pending batches while an unconfirmed batch already exists
+  const existingPending = db
+    .listChangeBatches(vaultId)
+    .find((b) => b.status === 'pending_upload');
+  if (existingPending) {
+    const pendingMap = db.getSnapshotEntriesMap(existingPending.targetSnapshotId);
+    let identicalToPending = pendingMap.size === entries.length;
+    if (identicalToPending) {
+      for (const e of entries) {
+        const p = pendingMap.get(e.cipherRelPath);
+        if (!p || p.fileSize !== e.fileSize || p.cipherSha256 !== e.cipherSha256) {
+          identicalToPending = false;
+          break;
+        }
+      }
+    }
+
+    if (identicalToPending) {
+      return {
+        batch: null,
+        noChanges: true,
+        blockedBecausePending: true,
+        existingPendingBatchId: existingPending.id,
+        message: `已存在待上传批次 #${existingPending.batchNumber}，本地密文较该批次无任何新增变化，无需重复生成。`
+      };
+    }
+
+    return {
+      batch: null,
+      noChanges: false,
+      blockedBecausePending: true,
+      existingPendingBatchId: existingPending.id,
+      message: `当前已存在待上传批次 #${existingPending.batchNumber}，且本地密文又有新变动。为避免重复批次导致明文关联遗漏，请先确认上传或作废批次 #${existingPending.batchNumber} 后再重新扫描。`
+    };
+  }
+
+  const unbackedMediaIds = db.getUnbackedActiveMediaIds(vaultId);
+
+  if (diffs.length === 0) {
+    if (baseSnap && unbackedMediaIds.length > 0) {
+      const reconciled = db.reconcileUnbackedMediaToLatestConfirmedBatch(vaultId);
+      return {
+        batch: null,
+        noChanges: true,
+        message: `底层密文目录与上次已确认基线完全一致（无新增/修改/删除），已自动校准 ${reconciled} 项媒体的已上传状态，无需创建新批次。`
+      };
+    }
+    return {
+      batch: null,
+      noChanges: true,
+      message: '底层密文目录与上次已确认基线完全一致（无任何密文变动），无需创建新批次。'
+    };
+  }
+
+  const batch = db.createCipherChangeBatch({
+    vaultId,
+    baseSnapshotId: baseSnap?.id ?? null,
+    entries,
+    diffs,
+    linkedMediaIds: unbackedMediaIds
+  });
+
+  safeLog.info('CipherScanner', 'Generated cipher change batch', {
+    vaultId,
+    batchNumber: batch.batchNumber,
+    added: batch.cipherAddedCount,
+    modified: batch.cipherModifiedCount,
+    deleted: batch.cipherDeletedCount,
+    linkedPlainCount: batch.plainCount
+  });
+
+  return {
+    batch,
+    noChanges: false,
+    message: `已生成批次 #${batch.batchNumber}：密文新增 ${batch.cipherAddedCount}、修改 ${batch.cipherModifiedCount}、删除 ${batch.cipherDeletedCount}，关联明文媒体 ${batch.plainCount} 项。`
+  };
+}
+
+/**
+ * Exports a strictly privacy-safe cipher-only manifest (zero plaintext filenames or paths).
+ */
+export function formatCipherManifestMarkdown(detail: ChangeBatchDetail): string {
+  const { batch, cipherDiffs } = detail;
+  const lines: string[] = [
+    `# MediaVault 加密变更清单 — 批次 #${batch.batchNumber}`,
+    '',
+    `- **生成时间**：${batch.createdAt}`,
+    `- **状态**：${batch.status}`,
+    `- **关联明文媒体数量**：${batch.plainCount} 项（明文信息已脱敏，不写入此清单）`,
+    `- **密文变更统计**：新增 ${batch.cipherAddedCount} / 修改 ${batch.cipherModifiedCount} / 删除 ${batch.cipherDeletedCount}`,
+    `- **预计上传密文总字节**：${batch.cipherUploadBytes} bytes`,
+    ''
+  ];
+
+  if (batch.userNote) {
+    lines.push(`- **备注**：${batch.userNote}`, '');
+  }
+
+  lines.push('| 变更类型 | 关键元数据 | 密文相对路径 | 大小 (Bytes) | 密文 SHA-256 |');
+  lines.push('|---|---|---|---|---|');
+  for (const d of cipherDiffs) {
+    lines.push(
+      `| ${d.diffType} | ${d.isCriticalMeta ? '是' : '否'} | \`${d.cipherRelPath}\` | ${d.fileSize} | \`${d.cipherSha256 ?? '-'}\` |`
+    );
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+async function walkCipherDir(
+  rootDir: string,
+  currentDir: string,
+  out: ScannedCipherFile[]
+): Promise<void> {
+  let entries;
+  try {
+    entries = await fs.readdir(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (shouldIgnoreEntry(entry.name)) continue;
+    const fullPath = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      await walkCipherDir(rootDir, fullPath, out);
+    } else if (entry.isFile()) {
+      try {
+        const stat = await fs.stat(fullPath);
+        const relPath = path.relative(rootDir, fullPath).split(path.sep).join('/');
+        out.push({
+          fullPath,
+          cipherRelPath: relPath,
+          fileSize: stat.size,
+          mtimeMs: Math.floor(stat.mtimeMs),
+          isCriticalMeta: isCriticalCipherMeta(relPath)
+        });
+      } catch {
+        // Ignore transient unreadable file
+      }
+    }
+  }
+}

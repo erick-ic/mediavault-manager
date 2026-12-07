@@ -1,0 +1,13 @@
+node_modules/
+dist/
+dist-electron/
+release/
+*.tsbuildinfo
+*.log
+*.mvbackup
+*.db
+*.db-*
+.DS_Store
+.env
+.env.*
+tests/.tmp-vault/

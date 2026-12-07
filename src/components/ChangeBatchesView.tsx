@@ -1,0 +1,703 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Download,
+  FileKey2,
+  FolderSearch,
+  GitCompareArrows,
+  Image as ImageIcon,
+  Lock,
+  RefreshCw,
+  X,
+  XCircle
+} from 'lucide-react';
+import type {
+  ChangeBatchDetail,
+  ChangeBatchSummary,
+  CipherDiffType,
+  VaultWithStatus
+} from '@shared/types';
+import { formatBytes, formatDateTime } from '../utils/format';
+import { ConfirmDialog } from './ConfirmDialog';
+
+interface ChangeBatchesViewProps {
+  vault: VaultWithStatus;
+  onBatchesChanged: () => Promise<void>;
+  onRefreshVault: () => Promise<VaultWithStatus | null>;
+}
+
+const STATUS_BADGE: Record<
+  ChangeBatchSummary['status'],
+  { label: string; className: string }
+> = {
+  pending_upload: {
+    label: '待上传百度网盘',
+    className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+  },
+  confirmed_uploaded: {
+    label: '已上传百度网盘',
+    className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+  },
+  cancelled: {
+    label: '已作废',
+    className: 'bg-slate-100 text-slate-500 ring-1 ring-slate-200'
+  }
+};
+
+const DIFF_BADGE: Record<CipherDiffType, { label: string; className: string }> = {
+  added: { label: '新增', className: 'bg-emerald-50 text-emerald-700' },
+  modified: { label: '修改', className: 'bg-blue-50 text-blue-700' },
+  deleted: { label: '删除', className: 'bg-red-50 text-red-700' }
+};
+
+export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
+  vault,
+  onBatchesChanged,
+  onRefreshVault
+}) => {
+  const [batches, setBatches] = useState<ChangeBatchSummary[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ChangeBatchDetail | null>(null);
+  const [loadingList, setLoadingList] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [acting, setActing] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<'cancel' | 'confirm_upload' | null>(null);
+  const [banner, setBanner] = useState<{
+    type: 'info' | 'warn' | 'success';
+    text: string;
+    revealPath?: string;
+  } | null>(null);
+  const [checkingLock, setCheckingLock] = useState(false);
+  const [lockNotice, setLockNotice] = useState<string | null>(null);
+  const [noteInput, setNoteInput] = useState('');
+  const [activeTab, setActiveTab] = useState<'cipher' | 'plain'>('cipher');
+  const [diffFilter, setDiffFilter] = useState<'all' | CipherDiffType>('all');
+
+  const isLocked = vault.lockState !== 'unlocked';
+
+  const handleCheckLockedState = async () => {
+    setCheckingLock(true);
+    setLockNotice(null);
+    try {
+      const [updated] = await Promise.all([
+        onRefreshVault(),
+        new Promise((r) => setTimeout(r, 600))
+      ]);
+      const nowTime = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      if (updated && updated.lockState === 'unlocked') {
+        setLockNotice(
+          `${nowTime} 检测结果：${vault.mountPointPath} 仍处于解锁挂载状态，请先在 Cryptomator 中完成锁定。`
+        );
+      } else {
+        setBanner({ type: 'success', text: `${nowTime} 已确认保险库处于锁定静止态，可以安全扫描本地密文。` });
+      }
+    } finally {
+      setCheckingLock(false);
+    }
+  };
+
+  const loadBatches = useCallback(async () => {
+    setLoadingList(true);
+    try {
+      const list = await window.mediaVault.listChangeBatches(vault.id);
+      setBatches(list);
+      setSelectedId((prev) => {
+        if (prev && list.some((b) => b.id === prev)) return prev;
+        return list[0]?.id ?? null;
+      });
+    } finally {
+      setLoadingList(false);
+    }
+  }, [vault.id]);
+
+  const loadDetail = useCallback(async (batchId: string | null) => {
+    if (!batchId) {
+      setDetail(null);
+      return;
+    }
+    const d = await window.mediaVault.getChangeBatchDetail(batchId);
+    setDetail(d);
+    setNoteInput(d?.batch.userNote ?? '');
+  }, []);
+
+  useEffect(() => {
+    void loadBatches();
+  }, [loadBatches]);
+
+  useEffect(() => {
+    void loadDetail(selectedId);
+  }, [selectedId, vault.lockState, loadDetail]);
+
+  const handleGenerateBatch = async () => {
+    setCreating(true);
+    setBanner(null);
+    setLockNotice(null);
+    try {
+      const res = await window.mediaVault.createChangeBatch(vault.id, false);
+      if (res.blockedBecauseUnlocked) {
+        setBanner({ type: 'warn', text: res.message });
+        return;
+      }
+      if (res.blockedBecausePending) {
+        if (res.existingPendingBatchId) {
+          setSelectedId(res.existingPendingBatchId);
+        }
+        setBanner({ type: res.noChanges ? 'info' : 'warn', text: res.message });
+        return;
+      }
+      if (res.noChanges) {
+        setBanner({ type: 'info', text: res.message });
+        return;
+      }
+      if (res.batch) {
+        setBanner({ type: 'success', text: res.message });
+        await loadBatches();
+        setSelectedId(res.batch.id);
+        await onBatchesChanged();
+      }
+    } catch (err) {
+      setBanner({
+        type: 'warn',
+        text: err instanceof Error ? err.message : '生成加密变更批次失败'
+      });
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleConfirmUploaded = async () => {
+    if (!detail) return;
+    setActing(true);
+    try {
+      await window.mediaVault.confirmChangeBatchUploaded(detail.batch.id, noteInput);
+      setBanner({
+        type: 'success',
+        text: `批次 #${detail.batch.batchNumber} 已确认上传百度网盘，关联的 ${detail.batch.plainCount} 项本地媒体已自动联动标记为「已备份」。`
+      });
+      await loadBatches();
+      await loadDetail(detail.batch.id);
+      await onBatchesChanged();
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const handleCancelBatch = async () => {
+    if (!detail) return;
+    setActing(true);
+    try {
+      await window.mediaVault.cancelChangeBatch(detail.batch.id);
+      setBanner({
+        type: 'info',
+        text: `批次 #${detail.batch.batchNumber} 已作废，关联媒体已回滚为「待备份」。`
+      });
+      await loadBatches();
+      await loadDetail(detail.batch.id);
+      await onBatchesChanged();
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const handleExportManifest = async () => {
+    if (!detail) return;
+    const saved = await window.mediaVault.exportBatchCipherManifest(detail.batch.id);
+    if (saved) {
+      setBanner({
+        type: 'success',
+        text: `纯密文变更清单已导出（不含任何明文文件名）。`,
+        revealPath: saved
+      });
+    }
+  };
+
+  const filteredDiffs = useMemo(() => {
+    if (!detail) return [];
+    if (diffFilter === 'all') return detail.cipherDiffs;
+    return detail.cipherDiffs.filter((d) => d.diffType === diffFilter);
+  }, [detail, diffFilter]);
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden">
+      {/* Top Action Header */}
+      <div className="glass-toolbar flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+        <div>
+          <h2 className="text-[14px] font-semibold text-slate-900">网盘上传批次（密文变更与联动）</h2>
+          <p className="mt-0.5 text-[12px] text-slate-500">
+            扫描生成新批次需在锁定态执行；确认已上传百度网盘、作废批次与导出清单在任意状态下均可操作。
+          </p>
+        </div>
+
+        <button
+          type="button"
+          disabled={creating || !isLocked}
+          title={!isLocked ? '锁定态专用：请先在 Cryptomator 中锁定保险库再生成上传批次' : '锁定态 · 扫描本地密文变化并生成百度网盘上传清单'}
+          onClick={() => void handleGenerateBatch()}
+          className="btn-base btn-primary"
+        >
+          {creating ? (
+            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <GitCompareArrows className="h-3.5 w-3.5" />
+          )}
+          {creating
+            ? '正在扫描本地密文目录...'
+            : !isLocked
+              ? '请先锁定保险库再生成批次'
+              : '扫描密文并生成上传批次'}
+        </button>
+      </div>
+
+      {/* Strict Quiescent Gate Banner when vault is still unlocked */}
+      {!isLocked && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/90 bg-amber-50/90 px-5 py-2.5 text-[12px] text-amber-900">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            <div>
+              <span className="font-medium">
+                安全限制：仅在保险库锁定（静止态）下允许生成加密变更批次，避免写入未落盘导致密文数据缺失。
+              </span>
+              {lockNotice && <div className="mt-0.5 text-[11px] text-amber-700">{lockNotice}</div>}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={checkingLock}
+            onClick={() => void handleCheckLockedState()}
+            className="btn-base btn-secondary h-7 px-2.5 text-[12px]"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checkingLock ? 'animate-spin' : ''}`} />
+            {checkingLock ? '正在检测...' : '我已锁定，检测状态'}
+          </button>
+        </div>
+      )}
+
+      {banner && (
+        <div
+          className={`flex items-center justify-between gap-3 border-b px-5 py-2 text-[12px] ${
+            banner.type === 'success'
+              ? 'border-emerald-200 bg-emerald-50/90 text-emerald-800'
+              : banner.type === 'warn'
+                ? 'border-amber-200 bg-amber-50/90 text-amber-800'
+                : 'border-blue-200 bg-blue-50/90 text-blue-800'
+          }`}
+        >
+          <span>{banner.text}</span>
+          <div className="flex shrink-0 items-center gap-3">
+            {banner.revealPath && (
+              <button
+                type="button"
+                onClick={() => void window.mediaVault.revealExportedFileInFinder(banner.revealPath!)}
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-600/12 px-2 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-600/20"
+              >
+                <FolderSearch className="h-3 w-3" />
+                去查看
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBanner(null)}
+              className="inline-flex items-center gap-1 text-[11px] opacity-75 hover:opacity-100"
+            >
+              <X className="h-3 w-3" />
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Compact 4-Step Onboarding Strip (only shown before first batch exists) */}
+      {batches.length === 0 && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-slate-900/6 bg-white/45 px-5 py-2 text-[11px] text-slate-600">
+          <span className="font-semibold text-slate-700">标准流程：</span>
+          <span>① 解锁后点击「刷新图库索引」</span>
+          <span className="text-slate-300">→</span>
+          <span>② 在 Cryptomator 中锁定保险库</span>
+          <span className="text-slate-300">→</span>
+          <span>③ 点击「扫描密文并生成上传批次」</span>
+          <span className="text-slate-300">→</span>
+          <span>④ 手动上传百度网盘后点「我已上传百度网盘，确认并联动索引」</span>
+        </div>
+      )}
+
+      {/* Split Panel: Batch List (Left) + Batch Detail (Right) */}
+      <div className="flex flex-1 overflow-hidden">
+        <aside className="w-72 shrink-0 overflow-y-auto border-r border-slate-200/80 bg-white/70 p-3">
+          {loadingList ? (
+            <div className="py-10 text-center text-xs text-slate-400">加载批次记录...</div>
+          ) : batches.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 p-5 text-center">
+              <FileKey2 className="mx-auto h-7 w-7 text-slate-300" />
+              <p className="mt-2 text-xs font-medium text-slate-600">暂无网盘上传批次</p>
+              <p className="mt-1 text-[11px] text-slate-400">
+                在 Cryptomator 锁定后，点击右上角按钮生成首次密文基线。
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {batches.map((b) => {
+                const badge = STATUS_BADGE[b.status];
+                const isSelected = b.id === selectedId;
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setSelectedId(b.id)}
+                    className={`glass-card-interactive w-full rounded-xl border p-3 text-left ${
+                      isSelected ? 'accent-selected bg-white/85' : 'border-white/80 hover:border-slate-300/80'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-900">
+                        批次 #{b.batchNumber}
+                      </span>
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${badge.className}`}>
+                        {badge.label}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-2 text-[11px] text-slate-600">
+                      <span>密文 +{b.cipherAddedCount} / ~{b.cipherModifiedCount} / -{b.cipherDeletedCount}</span>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
+                      <span>关联明文 {b.plainCount} 项</span>
+                      <span>{formatBytes(b.cipherUploadBytes)}</span>
+                    </div>
+                    <div className="mt-1 text-[10px] text-slate-400">{formatDateTime(b.createdAt)}</div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </aside>
+
+        {/* Right Detail Panel */}
+        <div className="flex flex-1 flex-col overflow-hidden bg-white/30">
+          {!detail ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+              <div className="glass-panel flex max-w-sm flex-col items-center rounded-2xl p-6">
+                <FileKey2 className="h-8 w-8 text-slate-400" />
+                <p className="mt-3 text-[13px] font-medium text-slate-700">
+                  {batches.length === 0 ? '尚未生成网盘上传批次' : '请在左侧选择一个上传批次查看详情'}
+                </p>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                  {isLocked
+                    ? '当前保险库已锁定，点击右上角「扫描密文并生成上传批次」即可建立或更新待上传密文清单。'
+                    : '请先在 Cryptomator 中锁定保险库进入静止态，再生成网盘上传批次。'}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Batch Summary & Confirm Bar */}
+              <div className="border-b border-slate-200/80 bg-white p-5">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-base font-semibold text-slate-900">
+                        网盘上传批次 #{detail.batch.batchNumber}
+                      </h3>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                          STATUS_BADGE[detail.batch.status].className
+                        }`}
+                      >
+                        {STATUS_BADGE[detail.batch.status].label}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-500">
+                      生成于 {formatDateTime(detail.batch.createdAt)}
+                      {detail.batch.confirmedAt
+                        ? ` · 确认上传百度网盘于 ${formatDateTime(detail.batch.confirmedAt)}`
+                        : ''}
+                      {' · '}待上传百度网盘密文约 {formatBytes(detail.batch.cipherUploadBytes)}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleExportManifest()}
+                      className="btn-base btn-secondary"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      导出纯密文清单
+                    </button>
+                    {detail.batch.status === 'pending_upload' && (
+                      <button
+                        type="button"
+                        disabled={acting}
+                        onClick={() => setConfirmAction('cancel')}
+                        className="btn-base btn-secondary text-red-600"
+                      >
+                        <XCircle className="h-3.5 w-3.5" />
+                        作废
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {detail.batch.status === 'pending_upload' && (
+                  <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/75 p-3">
+                    <Clock className="h-4 w-4 shrink-0 text-amber-600" />
+                    <input
+                      type="text"
+                      value={noteInput}
+                      onChange={(e) => setNoteInput(e.target.value)}
+                      placeholder="可选备注：例如 百度网盘 /备份/Vault_202612"
+                      className="glass-input h-8 min-w-[220px] flex-1 px-3 text-[12px]"
+                    />
+                    <button
+                      type="button"
+                      disabled={acting}
+                      onClick={() => setConfirmAction('confirm_upload')}
+                      className="btn-base btn-primary"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      我已上传百度网盘，确认并联动索引
+                    </button>
+                  </div>
+                )}
+
+                {detail.batch.status === 'confirmed_uploaded' && detail.batch.userNote && (
+                  <div className="mt-3 rounded-lg bg-emerald-50/60 px-3 py-2 text-xs text-emerald-800">
+                    百度网盘上传备注：{detail.batch.userNote}
+                  </div>
+                )}
+
+                {/* Tabs */}
+                <div className="mt-4 flex items-center gap-4 border-t border-slate-100 pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('cipher')}
+                    className={`text-xs font-medium pb-1 border-b-2 transition-colors ${
+                      activeTab === 'cipher'
+                        ? 'accent-tab-active'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    密文变更清单 ({detail.cipherDiffs.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('plain')}
+                    className={`text-xs font-medium pb-1 border-b-2 transition-colors ${
+                      activeTab === 'plain'
+                        ? 'accent-tab-active'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    关联明文媒体 ({detail.batch.plainCount})
+                  </button>
+                </div>
+              </div>
+
+              {/* Tab Content */}
+              <div className="flex-1 overflow-y-auto p-5">
+                {activeTab === 'cipher' ? (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-1.5">
+                      {(['all', 'added', 'modified', 'deleted'] as const).map((f) => (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => setDiffFilter(f)}
+                          className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                            diffFilter === f
+                              ? 'accent-pill-active'
+                              : 'border border-slate-200/80 bg-white/70 text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                          }`}
+                        >
+                          {f === 'all'
+                            ? `全部 (${detail.cipherDiffs.length})`
+                            : f === 'added'
+                              ? `新增 (${detail.batch.cipherAddedCount})`
+                              : f === 'modified'
+                                ? `修改 (${detail.batch.cipherModifiedCount})`
+                                : `删除 (${detail.batch.cipherDeletedCount})`}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-slate-100 bg-slate-50 text-[11px] text-slate-500">
+                          <tr>
+                            <th className="px-3 py-2 font-medium">变更</th>
+                            <th className="px-3 py-2 font-medium">密文相对路径</th>
+                            <th className="px-3 py-2 font-medium">大小</th>
+                            <th className="px-3 py-2 font-medium">密文 SHA-256</th>
+                            <th className="px-3 py-2 text-right font-medium">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {filteredDiffs.map((d) => {
+                            const dbadge = DIFF_BADGE[d.diffType];
+                            return (
+                              <tr key={d.id} className="list-row-interactive">
+                                <td className="px-3 py-2">
+                                  <span
+                                    className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${dbadge.className}`}
+                                  >
+                                    {dbadge.label}
+                                  </span>
+                                </td>
+                                <td className="max-w-md px-3 py-2 font-mono text-[11px] text-slate-800">
+                                  <div className="truncate">
+                                    {d.cipherRelPath}
+                                    {d.isCriticalMeta && (
+                                      <span className="ml-2 rounded bg-purple-50 px-1.5 py-0.5 font-sans text-[10px] font-medium text-purple-700">
+                                        关键元数据
+                                      </span>
+                                    )}
+                                  </div>
+                                  {d.matchedPlainName && (
+                                    <div className="accent-text mt-0.5 truncate font-sans text-[11px]">
+                                      ↳ 对应明文：{d.matchedPlainName}
+                                      {d.matchedConfidence === 'candidate' ? '（同大小候选）' : ''}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2 text-slate-600">{formatBytes(d.fileSize)}</td>
+                                <td className="px-3 py-2 font-mono text-[10px] text-slate-400">
+                                  {d.cipherSha256 ? `${d.cipherSha256.slice(0, 12)}…` : '-'}
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  {d.diffType !== 'deleted' && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void window.mediaVault.revealCipherFileInFinder(
+                                          vault.id,
+                                          d.cipherRelPath
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-50"
+                                    >
+                                      <FolderSearch className="h-3 w-3" />
+                                      定位本地
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          {filteredDiffs.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="py-8 text-center text-xs text-slate-400">
+                                当前筛选条件下无密文变更记录
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : detail.linkedMediaHiddenBecauseLocked ? (
+                  <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white p-10 text-center">
+                    <Lock className="h-8 w-8 text-slate-400" />
+                    <h4 className="mt-3 text-sm font-semibold text-slate-900">
+                      保险库已锁定，关联的 {detail.batch.plainCount} 项明文媒体已隐藏
+                    </h4>
+                    <p className="mt-1 text-xs text-slate-500">
+                      为保护隐私，解锁 Cryptomator 后即可查看本批次具体对应哪些照片与视频。
+                    </p>
+                    <button
+                      type="button"
+                      disabled={checkingLock}
+                      onClick={() => void handleCheckLockedState()}
+                      className="btn-base btn-primary mt-4"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${checkingLock ? 'animate-spin' : ''}`} />
+                      {checkingLock ? '正在检测...' : '刷新锁态'}
+                    </button>
+                  </div>
+                ) : detail.linkedMedia.length === 0 ? (
+                  <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-400">
+                    本批次未关联新的明文媒体（可能是纯目录/元数据变更或先前的变更已关联）
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                    {detail.linkedMedia.map((item) => (
+                      <div
+                        key={item.id}
+                        className="glass-card-interactive flex items-center gap-3 rounded-xl border border-white/80 p-2.5"
+                      >
+                        <div className="h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-slate-100">
+                          {item.hasThumbnail ? (
+                            <img
+                              src={`mv-thumb://${item.id}`}
+                              alt={item.fileName}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-slate-300">
+                              <ImageIcon className="h-5 w-5" />
+                            </div>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-medium text-slate-900">
+                            {item.fileName}
+                          </div>
+                          <div className="truncate font-mono text-[10px] text-slate-400">
+                            {item.relativePath}
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-slate-500">
+                            {formatBytes(item.fileSize)}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+      <ConfirmDialog
+        open={confirmAction === 'cancel' && Boolean(detail)}
+        tone="warning"
+        title={detail ? `确认作废加密变更批次 #${detail.batch.batchNumber}？` : ''}
+        description="作废后该批次将不再作为云端基线，其关联的待备份媒体会自动回滚为「待备份」状态，不会丢失任何待上传记录。"
+        details={[
+          '不会修改硬盘或百度网盘上的任何密文文件',
+          '作废后可随时在锁定状态下重新扫描生成新批次'
+        ]}
+        confirmLabel="确认作废"
+        busy={acting}
+        busyLabel="正在作废..."
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={async () => {
+          setConfirmAction(null);
+          await handleCancelBatch();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmAction === 'confirm_upload' && Boolean(detail)}
+        tone="success"
+        title={detail ? `确认批次 #${detail.batch.batchNumber} 已上传至百度网盘？` : ''}
+        description="确认后，本批次快照将成为新的云端基准快照，后续增量扫描与恢复校验都将以此为对照基线。"
+        details={
+          detail
+            ? [
+                `本次密文变更：新增 ${detail.batch.cipherAddedCount} / 修改 ${detail.batch.cipherModifiedCount} / 删除 ${detail.batch.cipherDeletedCount}（约 ${formatBytes(detail.batch.cipherUploadBytes)}）`,
+                `关联的 ${detail.batch.plainCount} 项明文媒体将自动标记为「已上传百度网盘」`
+              ]
+            : undefined
+        }
+        confirmLabel="确认已上传并联动"
+        busy={acting}
+        busyLabel="正在确认..."
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={async () => {
+          setConfirmAction(null);
+          await handleConfirmUploaded();
+        }}
+      />
+    </div>
+  );
+};

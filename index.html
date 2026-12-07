@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/app-icon.png" />
+    <title>MediaVault Manager</title>
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('mediavault.themeMode') || 'system';
+          var accent = localStorage.getItem('mediavault.accentColor') || 'blue';
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = mode === 'system' ? (prefersDark ? 'dark' : 'light') : mode;
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.dataset.accent = accent;
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="antialiased select-none">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

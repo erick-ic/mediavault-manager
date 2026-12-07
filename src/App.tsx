@@ -1,0 +1,1367 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronsUpDown,
+  CloudUpload,
+  Copy,
+  FileWarning,
+  Film,
+  FolderPlus,
+  GitCompareArrows,
+  Image as ImageIcon,
+  Images,
+  LayoutDashboard,
+  Lock,
+  LockOpen,
+  Pause,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Settings as SettingsIcon,
+  ShieldCheck,
+  Sparkles,
+  Star,
+  Tag as TagIcon,
+  Trash2,
+  X
+} from 'lucide-react';
+import type {
+  AppSettings,
+  CreateVaultInput,
+  DuplicateGroup,
+  MediaFilterCategory,
+  MediaItem,
+  MediaSortBy,
+  ScanProgress,
+  SortOrder,
+  TagRecord,
+  VaultStats,
+  VaultWithStatus
+} from '@shared/types';
+import { ChangeBatchesView } from './components/ChangeBatchesView';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import { DashboardView } from './components/DashboardView';
+import { DuplicatesView } from './components/DuplicatesView';
+import { MediaLibraryView } from './components/MediaLibraryView';
+import { RestoreVerifyView } from './components/RestoreVerifyView';
+import { SettingsView } from './components/SettingsView';
+import { VaultModal } from './components/VaultModal';
+import { useEscClose } from './utils/escManager';
+
+type NavSection = 'dashboard' | 'library' | 'duplicates' | 'batches' | 'verify' | 'settings';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  themeMode: 'system',
+  accentColor: 'blue',
+  customAccentHex: '#2563EB',
+  liquidGlass: {
+    preset: 'standard',
+    blurPx: 24,
+    opacity: 72,
+    saturation: 175,
+    specular: 85
+  },
+  scanConcurrency: 3,
+  unbackedReminderDays: 14,
+  spotCheckSampleLimit: 20,
+  splashDurationMs: 800,
+  dotColors: {
+    missing: '#F43F5E',
+    unbackedUp: '#F59E0B',
+    inBatch: '#3B82F6',
+    backedUp: '#10B981'
+  }
+};
+
+function readInitialSettings(): AppSettings {
+  try {
+    const themeMode = window.localStorage.getItem('mediavault.themeMode');
+    const accentColor = window.localStorage.getItem('mediavault.accentColor');
+    const customAccentHex = window.localStorage.getItem('mediavault.customAccentHex');
+    return {
+      ...DEFAULT_SETTINGS,
+      themeMode:
+        themeMode === 'light' || themeMode === 'dark' || themeMode === 'system'
+          ? themeMode
+          : DEFAULT_SETTINGS.themeMode,
+      accentColor: (accentColor as AppSettings['accentColor']) || DEFAULT_SETTINGS.accentColor,
+      customAccentHex:
+        customAccentHex && /^#[0-9a-fA-F]{6}$/.test(customAccentHex)
+          ? customAccentHex
+          : DEFAULT_SETTINGS.customAccentHex
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function cacheThemePreferences(s: AppSettings) {
+  try {
+    window.localStorage.setItem('mediavault.themeMode', s.themeMode);
+    window.localStorage.setItem('mediavault.accentColor', s.accentColor || 'blue');
+    if (s.customAccentHex) {
+      window.localStorage.setItem('mediavault.customAccentHex', s.customAccentHex);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const TAG_PALETTE = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4'];
+
+const EMPTY_STATS: VaultStats = {
+  totalCount: 0,
+  photoCount: 0,
+  videoCount: 0,
+  totalBytes: 0,
+  unbackedUpCount: 0,
+  unbackedUpBytes: 0,
+  inBatchCount: 0,
+  backedUpCount: 0,
+  missingCount: 0,
+  favoriteCount: 0,
+  duplicateGroupCount: 0,
+  pendingBatchCount: 0,
+  lastConfirmedUploadAt: null
+};
+
+const IDLE_PROGRESS = (vaultId: string): ScanProgress => ({
+  vaultId,
+  phase: 'idle',
+  totalFiles: 0,
+  processedFiles: 0,
+  skippedFiles: 0,
+  addedFiles: 0,
+  updatedFiles: 0,
+  movedFiles: 0,
+  missingFiles: 0,
+  errorFiles: 0
+});
+
+export function App() {
+  const [vaults, setVaults] = useState<VaultWithStatus[]>([]);
+  const [activeVaultId, setActiveVaultId] = useState<string | null>(null);
+  const [section, setSection] = useState<NavSection>('dashboard');
+  const [syncSpinning, setSyncSpinning] = useState(false);
+  const [showPauseBtn, setShowPauseBtn] = useState(false);
+  const [category, setCategory] = useState<MediaFilterCategory>('all');
+  const [activeTagId, setActiveTagId] = useState<string | null>(null);
+
+  const [stats, setStats] = useState<VaultStats>(EMPTY_STATS);
+  const [tags, setTags] = useState<TagRecord[]>([]);
+  const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
+  const [mediaTotal, setMediaTotal] = useState(0);
+  const [displayedCategory, setDisplayedCategory] = useState<MediaFilterCategory>('all');
+  const [displayedTagId, setDisplayedTagId] = useState<string | null>(null);
+  const [mediaLoading, setMediaLoading] = useState(false);
+
+  const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[]>([]);
+  const [duplicatesLoading, setDuplicatesLoading] = useState(false);
+
+  const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState<MediaSortBy>('modifiedAt');
+  const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
+
+  const [scanProgress, setScanProgress] = useState<ScanProgress>(IDLE_PROGRESS(''));
+  const [settings, setSettings] = useState<AppSettings>(readInitialSettings);
+  const [appHydrated, setAppHydrated] = useState(false);
+  const [splashLeaving, setSplashLeaving] = useState(false);
+  const [splashVisible, setSplashVisible] = useState(true);
+  const [showVaultModal, setShowVaultModal] = useState(false);
+  const [editingVault, setEditingVault] = useState<VaultWithStatus | null>(null);
+  const [removingVault, setRemovingVault] = useState<VaultWithStatus | null>(null);
+  const [deletingTag, setDeletingTag] = useState<TagRecord | null>(null);
+  const [sidebarTagInput, setSidebarTagInput] = useState('');
+  const [vaultMenuOpen, setVaultMenuOpen] = useState(false);
+  const vaultMenuRef = useRef<HTMLDivElement | null>(null);
+  const mediaReqSeqRef = useRef(0);
+  const dupReqSeqRef = useRef(0);
+
+  useEscClose(vaultMenuOpen, () => setVaultMenuOpen(false));
+
+  useEffect(() => {
+    if (!vaultMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (vaultMenuRef.current && !vaultMenuRef.current.contains(e.target as Node)) {
+        setVaultMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+    };
+  }, [vaultMenuOpen]);
+
+  const activeVault = useMemo(
+    () => vaults.find((v) => v.id === activeVaultId) ?? null,
+    [vaults, activeVaultId]
+  );
+
+  const activeTag = useMemo(
+    () => tags.find((t) => t.id === displayedTagId) ?? null,
+    [tags, displayedTagId]
+  );
+
+  const loadVaults = useCallback(async () => {
+    const list = await window.mediaVault.listVaults();
+    setVaults(list);
+    setActiveVaultId((prev) => {
+      if (prev && list.some((v) => v.id === prev)) return prev;
+      return list[0]?.id ?? null;
+    });
+  }, []);
+
+  const loadStatsAndTags = useCallback(async () => {
+    if (!activeVault) return;
+    const [nextStats, nextTags] = await Promise.all([
+      window.mediaVault.getVaultStats(activeVault.id),
+      window.mediaVault.listTags(activeVault.id)
+    ]);
+    setStats(nextStats);
+    setTags(nextTags);
+  }, [activeVault]);
+
+  const loadMedia = useCallback(async () => {
+    if (!activeVault) return;
+    if (activeVault.lockState !== 'unlocked') {
+      setMediaItems([]);
+      setMediaTotal(0);
+      setMediaLoading(false);
+      return;
+    }
+
+    const reqId = ++mediaReqSeqRef.current;
+    const targetCategory = category;
+    const targetTagId = activeTagId;
+    // Only show loading placeholder if local SQLite query takes > 150ms,
+    // eliminating the 1-frame white flash when switching sidebar categories.
+    const loadingTimer = setTimeout(() => {
+      if (mediaReqSeqRef.current === reqId) {
+        setMediaLoading(true);
+      }
+    }, 150);
+
+    try {
+      const res = await window.mediaVault.queryMedia({
+        vaultId: activeVault.id,
+        category: targetTagId ? 'all' : targetCategory,
+        tagId: targetTagId,
+        search,
+        sortBy,
+        sortOrder,
+        limit: 2000,
+        offset: 0
+      });
+      if (mediaReqSeqRef.current === reqId) {
+        // Atomically commit category, tag, items & total together so toolbar buttons
+        // (e.g. missing-view actions) and grid content never mismatch for 1 frame.
+        setDisplayedCategory(targetCategory);
+        setDisplayedTagId(targetTagId);
+        setMediaItems(res.items);
+        setMediaTotal(res.total);
+      }
+    } finally {
+      clearTimeout(loadingTimer);
+      if (mediaReqSeqRef.current === reqId) {
+        setMediaLoading(false);
+      }
+    }
+  }, [activeVault, category, activeTagId, search, sortBy, sortOrder]);
+
+  const loadDuplicates = useCallback(async () => {
+    if (!activeVault || activeVault.lockState !== 'unlocked') {
+      setDuplicateGroups([]);
+      setDuplicatesLoading(false);
+      return;
+    }
+
+    const reqId = ++dupReqSeqRef.current;
+    const loadingTimer = setTimeout(() => {
+      if (dupReqSeqRef.current === reqId) {
+        setDuplicatesLoading(true);
+      }
+    }, 150);
+
+    try {
+      const groups = await window.mediaVault.getDuplicateGroups(activeVault.id);
+      if (dupReqSeqRef.current === reqId) {
+        setDuplicateGroups(groups);
+      }
+    } finally {
+      clearTimeout(loadingTimer);
+      if (dupReqSeqRef.current === reqId) {
+        setDuplicatesLoading(false);
+      }
+    }
+  }, [activeVault]);
+
+  const refreshAll = useCallback(async () => {
+    await loadStatsAndTags();
+    if (section === 'duplicates') {
+      await loadDuplicates();
+    } else {
+      await loadMedia();
+    }
+  }, [loadStatsAndTags, loadDuplicates, loadMedia, section]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const bootstrap = async () => {
+      const startedAt = Date.now();
+      let targetDurationMs = DEFAULT_SETTINGS.splashDurationMs;
+      try {
+        const [loadedSettings, loadedVaults] = await Promise.all([
+          window.mediaVault.getSettings(),
+          window.mediaVault.listVaults()
+        ]);
+        if (cancelled) return;
+
+        targetDurationMs = loadedSettings.splashDurationMs ?? DEFAULT_SETTINGS.splashDurationMs;
+        cacheThemePreferences(loadedSettings);
+        setSettings(loadedSettings);
+        setVaults(loadedVaults);
+
+        const firstVault = loadedVaults[0] ?? null;
+        if (firstVault) {
+          setActiveVaultId(firstVault.id);
+          const [initialStats, initialTags] = await Promise.all([
+            window.mediaVault.getVaultStats(firstVault.id),
+            window.mediaVault.listTags(firstVault.id)
+          ]);
+          if (cancelled) return;
+          setStats(initialStats);
+          setTags(initialTags);
+        }
+
+        const remaining = targetDurationMs - (Date.now() - startedAt);
+        if (remaining > 0) {
+          await new Promise((r) => setTimeout(r, remaining));
+        }
+      } finally {
+        if (!cancelled) {
+          setAppHydrated(true);
+          if (targetDurationMs === 0) {
+            setSplashVisible(false);
+          } else {
+            setSplashLeaving(true);
+            hideTimer = setTimeout(() => {
+              setSplashVisible(false);
+            }, 290);
+          }
+        }
+      }
+    };
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+      if (hideTimer) clearTimeout(hideTimer);
+    };
+  }, []);
+
+  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => {
+    const attr = document.documentElement.dataset.theme;
+    return attr === 'dark' ? 'dark' : 'light';
+  });
+
+  // Apply light / dark / system theme & accent color to <html> reactively
+  useEffect(() => {
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const applyTheme = () => {
+      const resolved: 'light' | 'dark' =
+        settings.themeMode === 'system'
+          ? mediaQuery.matches
+            ? 'dark'
+            : 'light'
+          : settings.themeMode;
+      document.documentElement.dataset.theme = resolved;
+      setResolvedTheme(resolved);
+    };
+    applyTheme();
+    mediaQuery.addEventListener('change', applyTheme);
+    return () => mediaQuery.removeEventListener('change', applyTheme);
+  }, [settings.themeMode]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const key = settings.accentColor || 'blue';
+    root.dataset.accent = key;
+
+    if (key === 'custom' && /^#[0-9a-fA-F]{6}$/.test(settings.customAccentHex || '')) {
+      const hex = settings.customAccentHex;
+      let r = parseInt(hex.slice(1, 3), 16);
+      let g = parseInt(hex.slice(3, 5), 16);
+      let b = parseInt(hex.slice(5, 7), 16);
+
+      // Smart theme-mode contrast fallback:
+      // - Dark mode: if custom color HSL lightness < 45%, lift to 55% for legibility on dark glass
+      // - Light mode: if custom color HSL lightness > 62%, deepen to 48% for legibility on light glass
+      const rf = r / 255;
+      const gf = g / 255;
+      const bf = b / 255;
+      const max = Math.max(rf, gf, bf);
+      const min = Math.min(rf, gf, bf);
+      let l = (max + min) / 2;
+      const needsDarkLift = resolvedTheme === 'dark' && l < 0.45;
+      const needsLightDeepen = resolvedTheme === 'light' && l > 0.62;
+      if (needsDarkLift || needsLightDeepen) {
+        let h = 0;
+        let s = 0;
+        const d = max - min;
+        if (d !== 0) {
+          s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+          if (max === rf) h = (gf - bf) / d + (gf < bf ? 6 : 0);
+          else if (max === gf) h = (bf - rf) / d + 2;
+          else h = (rf - gf) / d + 4;
+          h /= 6;
+        }
+        l = needsDarkLift ? 0.55 : 0.48;
+        const hue2rgb = (p: number, q: number, t: number) => {
+          let tt = t;
+          if (tt < 0) tt += 1;
+          if (tt > 1) tt -= 1;
+          if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+          if (tt < 1 / 2) return q;
+          if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+          return p;
+        };
+        const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+        const p = 2 * l - q;
+        r = Math.round(hue2rgb(p, q, h + 1 / 3) * 255);
+        g = Math.round(hue2rgb(p, q, h) * 255);
+        b = Math.round(hue2rgb(p, q, h - 1 / 3) * 255);
+      }
+
+      const clamp = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
+      const toHex = (cr: number, cg: number, cb: number) =>
+        `#${[cr, cg, cb].map((v) => clamp(v).toString(16).padStart(2, '0')).join('')}`;
+
+      const finalHex = toHex(r, g, b);
+      const lightHex = toHex(r + (255 - r) * 0.16, g + (255 - g) * 0.16, b + (255 - b) * 0.16);
+      const darkHex = toHex(r * 0.84, g * 0.84, b * 0.84);
+      const perceivedLuminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+
+      root.style.setProperty('--accent', finalHex);
+      root.style.setProperty('--accent-light', lightHex);
+      root.style.setProperty('--accent-dark', darkHex);
+      root.style.setProperty('--accent-rgb', `${r}, ${g}, ${b}`);
+      root.style.setProperty(
+        '--accent-secondary-rgb',
+        `${clamp(r * 0.8 + 30)}, ${clamp(g * 0.85 + 25)}, ${clamp(b * 0.9 + 35)}`
+      );
+      root.style.setProperty('--accent-on', perceivedLuminance > 0.62 ? '#09090b' : '#ffffff');
+    } else {
+      root.style.removeProperty('--accent');
+      root.style.removeProperty('--accent-light');
+      root.style.removeProperty('--accent-dark');
+      root.style.removeProperty('--accent-rgb');
+      root.style.removeProperty('--accent-secondary-rgb');
+      root.style.removeProperty('--accent-on');
+    }
+  }, [settings.accentColor, settings.customAccentHex, resolvedTheme]);
+
+  // Apply Apple Liquid Glass surface variables reactively
+  useEffect(() => {
+    const root = document.documentElement;
+    const g = settings.liquidGlass ?? DEFAULT_SETTINGS.liquidGlass;
+    const alpha = Math.min(1, Math.max(0.4, g.opacity / 100));
+    const sidebarAlpha = Math.min(1, Math.max(0.38, alpha - 0.04));
+    const toolbarAlpha = Math.min(1, Math.max(0.38, alpha - 0.06));
+    const modalAlpha = Math.min(0.98, Math.max(0.74, alpha + 0.14));
+    const specular = Math.min(1, Math.max(0, g.specular / 100));
+
+    root.style.setProperty('--glass-blur', `${g.blurPx}px`);
+    root.style.setProperty('--glass-alpha', alpha.toFixed(2));
+    root.style.setProperty('--glass-sidebar-alpha', sidebarAlpha.toFixed(2));
+    root.style.setProperty('--glass-toolbar-alpha', toolbarAlpha.toFixed(2));
+    root.style.setProperty('--glass-modal-alpha', modalAlpha.toFixed(2));
+    root.style.setProperty('--glass-sat', `${g.saturation}%`);
+    root.style.setProperty('--glass-specular', specular.toFixed(2));
+  }, [settings.liquidGlass]);
+
+  const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
+    const updated = await window.mediaVault.updateSettings(patch);
+    cacheThemePreferences(updated);
+    setSettings(updated);
+  };
+
+  useEffect(() => {
+    void loadStatsAndTags();
+  }, [loadStatsAndTags]);
+
+  useEffect(() => {
+    if (section === 'duplicates') {
+      void loadDuplicates();
+    } else {
+      void loadMedia();
+    }
+  }, [section, loadMedia, loadDuplicates]);
+
+  useEffect(() => {
+    const unsubProgress = window.mediaVault.onScanProgress((progress) => {
+      if (progress.vaultId === activeVaultId) {
+        setScanProgress(progress);
+        if (progress.phase === 'completed' || progress.phase === 'paused') {
+          void refreshAll();
+          void loadVaults();
+        }
+      }
+    });
+
+    const unsubVault = window.mediaVault.onVaultStatusChanged((updated) => {
+      setVaults((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
+      if (updated.id === activeVaultId && updated.lockState !== 'unlocked') {
+        setMediaItems([]);
+        setMediaTotal(0);
+        setDuplicateGroups([]);
+      }
+    });
+
+    return () => {
+      unsubProgress();
+      unsubVault();
+    };
+  }, [activeVaultId, refreshAll, loadVaults]);
+
+  const handleSaveVault = async (input: CreateVaultInput, editId?: string) => {
+    if (editId) {
+      const updated = await window.mediaVault.updateVault({ ...input, id: editId });
+      setVaults((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
+    } else {
+      const created = await window.mediaVault.addVault(input);
+      setVaults((prev) => [...prev, created]);
+      setActiveVaultId(created.id);
+    }
+  };
+
+  const handleConfirmRemoveVault = async () => {
+    if (!removingVault) return;
+    const targetId = removingVault.id;
+    await window.mediaVault.removeVault(targetId);
+    setRemovingVault(null);
+    setMediaItems([]);
+    setMediaTotal(0);
+    setDuplicateGroups([]);
+    setStats(EMPTY_STATS);
+    await loadVaults();
+  };
+
+  const handleStartScan = async (forceRebuild = false) => {
+    if (!activeVault) return;
+    setSyncSpinning(true);
+    try {
+      await Promise.all([
+        window.mediaVault.startPlainScan(activeVault.id, forceRebuild),
+        new Promise((r) => setTimeout(r, 600))
+      ]);
+    } finally {
+      setSyncSpinning(false);
+    }
+  };
+
+  const handlePauseScan = async () => {
+    if (!activeVault) return;
+    await window.mediaVault.pausePlainScan(activeVault.id);
+  };
+
+  const handleRefreshVault = async (): Promise<VaultWithStatus | null> => {
+    if (!activeVault) return null;
+    const updated = await window.mediaVault.refreshVaultStatus(activeVault.id);
+    setVaults((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
+    return updated;
+  };
+
+  const handleToggleFavorite = async (mediaId: string) => {
+    const nextFav = await window.mediaVault.toggleFavorite(mediaId);
+    setMediaItems((prev) =>
+      prev.map((item) => (item.id === mediaId ? { ...item, isFavorite: nextFav } : item))
+    );
+    await loadStatsAndTags();
+  };
+
+  const handleSetMediaTags = async (mediaId: string, tagIds: string[]) => {
+    const updatedTags = await window.mediaVault.setMediaTags(mediaId, tagIds);
+    setMediaItems((prev) =>
+      prev.map((item) => (item.id === mediaId ? { ...item, tags: updatedTags } : item))
+    );
+    await loadStatsAndTags();
+  };
+
+  const handleCreateTag = async (name: string): Promise<TagRecord> => {
+    const color = TAG_PALETTE[tags.length % TAG_PALETTE.length];
+    const created = await window.mediaVault.createTag(name, color);
+    await loadStatsAndTags();
+    return created;
+  };
+
+  const handleCreateAndAttachTag = async (mediaId: string, name: string) => {
+    const created = await handleCreateTag(name);
+    const current = mediaItems.find((i) => i.id === mediaId);
+    const nextIds = Array.from(new Set([...(current?.tags.map((t) => t.id) ?? []), created.id]));
+    await handleSetMediaTags(mediaId, nextIds);
+  };
+
+  const handleDeleteTag = async (tagId: string) => {
+    await window.mediaVault.deleteTag(tagId);
+    if (activeTagId === tagId) {
+      setActiveTagId(null);
+    }
+    await refreshAll();
+  };
+
+  const handleConfirmDeleteDuplicates = async (mediaIds: string[]) => {
+    if (!activeVault) return;
+    await window.mediaVault.deleteMediaFiles(activeVault.id, mediaIds);
+    await loadStatsAndTags();
+    await loadDuplicates();
+  };
+
+  const isScanning =
+    scanProgress.phase === 'discovering' ||
+    scanProgress.phase === 'indexing' ||
+    scanProgress.phase === 'finalizing';
+
+  // Only switch to the "Pause" button for genuinely long scans (> 500ms) so fast incremental
+  // syncs don't flicker or remount the Sync button mid-spin.
+  useEffect(() => {
+    if (!isScanning) {
+      setShowPauseBtn(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowPauseBtn(true), 500);
+    return () => clearTimeout(timer);
+  }, [isScanning]);
+
+  useEffect(() => {
+    if (!activeVault || scanProgress.phase !== 'completed') return;
+    const timer = setTimeout(() => {
+      setScanProgress((prev) =>
+        prev.phase === 'completed' && prev.vaultId === activeVault.id
+          ? IDLE_PROGRESS(activeVault.id)
+          : prev
+      );
+    }, 4500);
+    return () => clearTimeout(timer);
+  }, [activeVault, scanProgress.phase, scanProgress.message]);
+
+  return (
+    <div className="apple-canvas flex h-screen w-screen overflow-hidden text-slate-900">
+      {/* Left Glass Sidebar */}
+      <aside className="glass-sidebar flex w-60 shrink-0 flex-col">
+        <div className="titlebar-drag flex h-12 items-center justify-end gap-1.5 px-4">
+          <img src="/app-icon.png" alt="MediaVault" className="h-5 w-5" />
+          <span className="text-[12px] font-semibold tracking-tight text-slate-600">MediaVault</span>
+        </div>
+
+        {/* Vault Selector */}
+        <div className="px-3 pb-3">
+          <div className="flex items-center justify-between px-1 pb-1.5">
+            <span className="text-[11px] font-medium text-slate-500">加密保险库</span>
+            <div className="flex items-center gap-0.5">
+              {activeVault && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingVault(activeVault);
+                      setShowVaultModal(true);
+                    }}
+                    title="编辑当前保险库配置"
+                    className="rounded-lg p-1 text-slate-500 transition-colors hover:bg-white/70 hover:text-slate-900"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRemovingVault(activeVault)}
+                    title="从应用中移除当前保险库"
+                    className="rounded-lg p-1 text-slate-500 transition-colors hover:bg-red-500/12 hover:text-red-600"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingVault(null);
+                  setShowVaultModal(true);
+                }}
+                title="添加保险库"
+                className="rounded-lg p-1 text-slate-500 transition-colors hover:bg-white/70 hover:text-slate-900"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+          {vaults.length > 0 && activeVault ? (
+            <div ref={vaultMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setVaultMenuOpen((v) => !v)}
+                className={`group flex w-full items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition-all ${
+                  vaultMenuOpen
+                    ? 'accent-selected bg-white/85'
+                    : 'border-slate-900/8 bg-white/60 hover:bg-white/85'
+                }`}
+              >
+                <div className="accent-soft-bg relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
+                  {activeVault.lockState === 'unlocked' ? (
+                    <LockOpen className="h-4 w-4" />
+                  ) : (
+                    <Lock className="h-4 w-4" />
+                  )}
+                  <span
+                    className={`status-dot absolute -bottom-0.5 -right-0.5 !h-2.5 !w-2.5 ${
+                      activeVault.lockState === 'unlocked'
+                        ? 'status-dot--unlocked'
+                        : activeVault.lockState === 'locked'
+                          ? 'status-dot--locked'
+                          : 'status-dot--missing'
+                    }`}
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-[13px] font-semibold leading-tight text-slate-900">
+                      {activeVault.name}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium leading-none ${
+                        activeVault.lockState === 'unlocked'
+                          ? 'bg-emerald-500/12 text-emerald-700'
+                          : activeVault.lockState === 'locked'
+                            ? 'bg-amber-500/15 text-amber-700'
+                            : 'bg-red-500/12 text-red-600'
+                      }`}
+                    >
+                      {activeVault.lockState === 'unlocked'
+                        ? '已解锁'
+                        : activeVault.lockState === 'locked'
+                          ? '已锁定'
+                          : '路径异常'}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+                    {activeVault.lockState === 'unlocked'
+                      ? activeVault.mountPointPath
+                      : '隐私防护中'}
+                  </div>
+                </div>
+                <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-slate-400 transition-colors group-hover:text-slate-600" />
+              </button>
+
+              {vaultMenuOpen && (
+                <div className="glass-modal absolute left-0 right-0 top-full z-40 mt-1.5 overflow-hidden rounded-xl p-1.5">
+                  <div className="max-h-[94px] space-y-0.5 overflow-y-auto">
+                    {vaults.map((v) => {
+                      const isCurrent = v.id === activeVault.id;
+                      return (
+                        <button
+                          key={v.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveVaultId(v.id);
+                            setVaultMenuOpen(false);
+                          }}
+                          className={`list-item-interactive flex h-[30px] w-full items-center gap-2 rounded-lg px-2 text-left text-[12px] ${
+                            isCurrent
+                              ? 'accent-soft-bg font-semibold'
+                              : 'text-slate-700 hover:text-slate-900'
+                          }`}
+                        >
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              v.lockState === 'unlocked'
+                                ? 'bg-emerald-500'
+                                : v.lockState === 'locked'
+                                  ? 'bg-amber-500'
+                                  : 'bg-red-500'
+                            }`}
+                          />
+                          <span className="min-w-0 flex-1 truncate">{v.name}</span>
+                          {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="mt-1 border-t border-slate-900/6 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVaultMenuOpen(false);
+                        setEditingVault(null);
+                        setShowVaultModal(true);
+                      }}
+                      className="list-item-interactive flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-[12px] font-medium text-slate-600 hover:text-slate-900"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      添加新保险库
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowVaultModal(true)}
+              className="btn-base btn-secondary w-full"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              添加已有保险库
+            </button>
+          )}
+        </div>
+
+        {/* Navigation Links */}
+        <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-2">
+          <div>
+            <SidebarItem
+              icon={<LayoutDashboard className="h-4 w-4" />}
+              label="首页概览"
+              active={section === 'dashboard'}
+              onClick={() => {
+                setSection('dashboard');
+                setActiveTagId(null);
+              }}
+            />
+          </div>
+
+          <div>
+            <div className="mb-1 px-2 text-[11px] font-medium text-slate-400">媒体库</div>
+            <div className="space-y-0.5">
+              <SidebarItem
+                icon={<Images className="h-4 w-4" />}
+                label="全部媒体"
+                badge={stats.totalCount}
+                active={section === 'library' && !activeTagId && category === 'all'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('all');
+                }}
+              />
+              <SidebarItem
+                icon={<ImageIcon className="h-4 w-4" />}
+                label="图片"
+                badge={stats.photoCount}
+                active={section === 'library' && !activeTagId && category === 'photos'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('photos');
+                }}
+              />
+              <SidebarItem
+                icon={<Film className="h-4 w-4" />}
+                label="视频"
+                badge={stats.videoCount}
+                active={section === 'library' && !activeTagId && category === 'videos'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('videos');
+                }}
+              />
+              <SidebarItem
+                icon={<Star className="h-4 w-4" />}
+                label="收藏"
+                badge={stats.favoriteCount}
+                active={section === 'library' && !activeTagId && category === 'favorites'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('favorites');
+                }}
+              />
+              <SidebarItem
+                icon={<Sparkles className="h-4 w-4" />}
+                label="最近新增"
+                active={section === 'library' && !activeTagId && category === 'recent'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('recent');
+                }}
+              />
+              <SidebarItem
+                icon={<Copy className="h-4 w-4" />}
+                label="重复文件"
+                badge={stats.duplicateGroupCount}
+                active={section === 'duplicates'}
+                onClick={() => {
+                  setSection('duplicates');
+                  setActiveTagId(null);
+                }}
+              />
+              <SidebarItem
+                icon={<CloudUpload className="h-4 w-4" />}
+                label="待备份"
+                badge={stats.unbackedUpCount}
+                active={section === 'library' && !activeTagId && category === 'unbacked_up'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('unbacked_up');
+                }}
+              />
+              <SidebarItem
+                icon={<FileWarning className="h-4 w-4" />}
+                label="缺失文件"
+                badge={stats.missingCount}
+                active={section === 'library' && !activeTagId && category === 'missing'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('missing');
+                }}
+              />
+            </div>
+          </div>
+
+          {/* Tags Section */}
+          <div>
+            <div className="mb-1 flex items-center justify-between px-2">
+              <span className="text-[11px] font-medium text-slate-400">标签</span>
+            </div>
+            <div className="space-y-0.5">
+              {tags.map((tag) => (
+                <div key={tag.id} className="group flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSection('library');
+                      setActiveTagId(tag.id);
+                    }}
+                    className={`list-item-interactive flex flex-1 items-center justify-between rounded-xl border px-2.5 py-1.5 text-[13px] font-medium ${
+                      section === 'library' && activeTagId === tag.id
+                        ? 'sidebar-item-active'
+                        : 'border-transparent text-slate-700 hover:text-slate-900'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 truncate">
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: tag.color }}
+                        />
+                      </span>
+                      <span className="truncate">{tag.name}</span>
+                    </span>
+                    {tag.mediaCount > 0 && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium ${
+                          section === 'library' && activeTagId === tag.id
+                            ? 'accent-soft-bg'
+                            : 'bg-slate-900/6 text-slate-600'
+                        }`}
+                      >
+                        {tag.mediaCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    title="删除标签"
+                    onClick={() => setDeletingTag(tag)}
+                    className="ml-0.5 hidden rounded-lg p-1 text-slate-400 hover:bg-slate-200 hover:text-red-600 group-hover:inline-flex"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <form
+              className="sidebar-tag-form mt-0.5 flex items-center gap-2 rounded-xl border border-transparent px-2.5 py-1.5 transition-all"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmed = sidebarTagInput.trim();
+                if (!trimmed) return;
+                void handleCreateTag(trimmed);
+                setSidebarTagInput('');
+              }}
+            >
+              <TagIcon className="h-4 w-4 shrink-0 text-slate-400" />
+              <input
+                type="text"
+                value={sidebarTagInput}
+                onChange={(e) => setSidebarTagInput(e.target.value)}
+                placeholder="新建标签..."
+                className="w-full bg-transparent text-[13px] font-medium text-slate-700 placeholder:text-slate-400 focus:outline-none"
+              />
+            </form>
+          </div>
+
+          <div>
+            <div className="mb-1 px-2 text-[11px] font-medium text-slate-400">密文与恢复</div>
+            <div className="space-y-0.5">
+              <SidebarItem
+                icon={<GitCompareArrows className="h-4 w-4" />}
+                label="网盘上传批次"
+                badge={stats.pendingBatchCount}
+                active={section === 'batches'}
+                onClick={() => {
+                  setSection('batches');
+                  setActiveTagId(null);
+                }}
+              />
+              <SidebarItem
+                icon={<ShieldCheck className="h-4 w-4" />}
+                label="恢复与校验中心"
+                active={section === 'verify'}
+                onClick={() => {
+                  setSection('verify');
+                  setActiveTagId(null);
+                }}
+              />
+            </div>
+          </div>
+        </nav>
+
+        {/* Bottom Settings Entry */}
+        <div className="border-t border-slate-900/6 p-3">
+          <SidebarItem
+            icon={<SettingsIcon className="h-4 w-4" />}
+            label="设置"
+            active={section === 'settings'}
+            onClick={() => {
+              setSection('settings');
+              setActiveTagId(null);
+            }}
+          />
+        </div>
+      </aside>
+
+      {/* Main Content Column (Full-bleed minimalist macOS layout; overlaid top drag strip) */}
+      <div className="relative flex flex-1 flex-col overflow-hidden">
+        <div className="titlebar-drag pointer-events-auto absolute inset-x-0 top-0 z-20 h-2.5" />
+
+        <main className="flex-1 overflow-y-auto">
+          {section === 'settings' ? (
+            <SettingsView
+              settings={settings}
+              vaultCount={vaults.length}
+              onUpdateSettings={handleUpdateSettings}
+            />
+          ) : !appHydrated ? (
+            <div className="h-full" />
+          ) : !activeVault ? (
+            <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+              <div className="glass-panel flex max-w-md flex-col items-center rounded-3xl p-8">
+                <img src="/app-icon.png" alt="MediaVault" className="h-16 w-16" />
+                <h2 className="mt-4 text-[16px] font-semibold text-slate-900">
+                  欢迎使用 MediaVault Manager
+                </h2>
+                <p className="mt-1.5 text-[12px] leading-relaxed text-slate-500">
+                  先添加一个已有的 Cryptomator 保险库，即可安全建立加密媒体索引、整理标签与重复文件，并追踪每次加密产生的密文变化。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowVaultModal(true)}
+                  className="btn-base btn-primary mt-5"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  添加 Cryptomator 保险库
+                </button>
+              </div>
+            </div>
+          ) : section === 'dashboard' ? (
+            <DashboardView
+              vault={activeVault}
+              stats={stats}
+              recentItems={
+                activeVault.lockState === 'unlocked'
+                  ? mediaItems.filter((i) => i.lifecycleState === 'active').slice(0, 8)
+                  : []
+              }
+              isScanning={isScanning}
+              syncSpinning={syncSpinning}
+              showPauseBtn={showPauseBtn}
+              onStartScan={() => void handleStartScan(false)}
+              onPauseScan={() => void handlePauseScan()}
+              onOpenLibrary={() => {
+                setSection('library');
+                setActiveTagId(null);
+                setCategory('all');
+              }}
+              onOpenDuplicates={() => {
+                setSection('duplicates');
+                setActiveTagId(null);
+              }}
+              onOpenBatches={() => {
+                setSection('batches');
+                setActiveTagId(null);
+              }}
+              onRevealCipher={() => void window.mediaVault.revealCipherRootInFinder(activeVault.id)}
+            />
+          ) : section === 'library' ? (
+            <MediaLibraryView
+              vault={activeVault}
+              category={displayedCategory}
+              dotColors={settings.dotColors}
+              activeTag={activeTag}
+              allTags={tags}
+              items={mediaItems}
+              total={mediaTotal}
+              loading={mediaLoading}
+              search={search}
+              sortBy={sortBy}
+              sortOrder={sortOrder}
+              onSearchChange={setSearch}
+              onSortByChange={setSortBy}
+              onToggleSortOrder={() => setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
+              onRefreshStatus={handleRefreshVault}
+              isScanning={isScanning}
+              syncSpinning={syncSpinning}
+              showPauseBtn={showPauseBtn}
+              onStartScan={() => void handleStartScan(false)}
+              onPauseScan={() => void handlePauseScan()}
+              onRevealInFinder={(item) =>
+                void window.mediaVault.revealMediaInFinder(activeVault.id, item.id)
+              }
+              onToggleFavorite={handleToggleFavorite}
+              onSetMediaTags={handleSetMediaTags}
+              onCreateAndAttachTag={handleCreateAndAttachTag}
+              onSyncCipherMappings={async () => {
+                const res = await window.mediaVault.syncMediaCipherMappings(activeVault.id);
+                await loadMedia();
+                return res;
+              }}
+              onDismissMissing={async (mediaIds) => {
+                await window.mediaVault.dismissMissingMedia(activeVault.id, mediaIds);
+                await refreshAll();
+              }}
+            />
+          ) : section === 'duplicates' ? (
+            <DuplicatesView
+              vault={activeVault}
+              groups={duplicateGroups}
+              loading={duplicatesLoading}
+              onRefreshStatus={handleRefreshVault}
+              onRefreshDuplicates={() => void loadDuplicates()}
+              onRevealInFinder={(item) =>
+                void window.mediaVault.revealMediaInFinder(activeVault.id, item.id)
+              }
+              onConfirmDelete={handleConfirmDeleteDuplicates}
+            />
+          ) : section === 'batches' ? (
+            <ChangeBatchesView
+              vault={activeVault}
+              onBatchesChanged={refreshAll}
+              onRefreshVault={handleRefreshVault}
+            />
+          ) : (
+            <RestoreVerifyView
+              vault={activeVault}
+              spotCheckSampleLimit={settings.spotCheckSampleLimit}
+              onRebuildIndex={() => void handleStartScan(true)}
+              onDatabaseImported={async () => {
+                await loadVaults();
+                await refreshAll();
+              }}
+            />
+          )}
+        </main>
+
+        {/* Floating Scan Progress / Result Toast (top-right, below toolbar so controls are never blocked) */}
+        {activeVault && scanProgress.phase !== 'idle' && scanProgress.message && (
+          <div className="glass-modal fixed top-[72px] right-5 z-40 flex max-w-xl items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-[12px] text-slate-700">
+            {isScanning ? (
+              <RefreshCw className="accent-text h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : (
+              <Check className="accent-text h-3.5 w-3.5 shrink-0" />
+            )}
+            <span className="leading-snug">
+              {scanProgress.message}
+              {scanProgress.phase === 'completed' &&
+                (scanProgress.addedFiles > 0 || scanProgress.updatedFiles > 0 || stats.unbackedUpCount > 0) && (
+                  <span className="text-slate-500">
+                    {' '}· 锁定保险库后可前往「网盘上传批次」生成上传清单
+                  </span>
+                )}
+            </span>
+            {isScanning && scanProgress.totalFiles > 0 && (
+              <span className="accent-text shrink-0 font-mono text-[11px] font-semibold">
+                {scanProgress.processedFiles}/{scanProgress.totalFiles}
+              </span>
+            )}
+            {isScanning ? (
+              <button
+                type="button"
+                onClick={() => void handlePauseScan()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/25"
+              >
+                <Pause className="h-3 w-3" />
+                暂停
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setScanProgress(IDLE_PROGRESS(activeVault.id))}
+                title="关闭提示"
+                className="shrink-0 rounded-md p-0.5 text-slate-400 hover:bg-slate-900/6 hover:text-slate-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {showVaultModal && (
+        <VaultModal
+          initial={editingVault}
+          onClose={() => {
+            setShowVaultModal(false);
+            setEditingVault(null);
+          }}
+          onSubmit={handleSaveVault}
+        />
+      )}
+
+      <ConfirmDialog
+        open={Boolean(removingVault)}
+        tone="danger"
+        title={removingVault ? `从应用中移除「${removingVault.name}」？` : ''}
+        description="此操作仅会移除 MediaVault Manager 中保存的该保险库配置、媒体索引与密文批次记录，你随时可以重新添加。"
+        details={[
+          '绝不会删除或修改硬盘上的 Cryptomator 保险库与原始媒体文件',
+          '该保险库在本地索引库中的标签关联、收藏与历史批次记录将被清除'
+        ]}
+        confirmLabel="确认移除"
+        onCancel={() => setRemovingVault(null)}
+        onConfirm={handleConfirmRemoveVault}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deletingTag)}
+        tone="danger"
+        title={deletingTag ? `确认删除标签「${deletingTag.name}」？` : ''}
+        description={
+          deletingTag && deletingTag.mediaCount > 0
+            ? `该标签当前已关联 ${deletingTag.mediaCount} 个媒体文件，删除后将自动解除所有关联。`
+            : '删除后该标签将从标签列表中移除，可随时重新创建。'
+        }
+        details={['仅删除标签记录，不会影响任何媒体文件或密文备份']}
+        confirmLabel="确认删除"
+        onCancel={() => setDeletingTag(null)}
+        onConfirm={async () => {
+          if (!deletingTag) return;
+          const targetId = deletingTag.id;
+          setDeletingTag(null);
+          await handleDeleteTag(targetId);
+        }}
+      />
+      {splashVisible && (
+        <div
+          aria-hidden={splashLeaving}
+          className={`apple-canvas splash-overlay fixed inset-0 z-[100] flex flex-col items-center justify-center ${
+            splashLeaving ? 'splash-overlay--leaving' : ''
+          }`}
+        >
+          <div className="splash-stage relative flex flex-col items-center">
+            <div className="splash-halo pointer-events-none absolute -top-10 h-44 w-44 rounded-full blur-2xl" />
+            <svg
+              viewBox="0 0 120 96"
+              fill="none"
+              className="relative h-20 w-[100px]"
+              aria-hidden="true"
+            >
+              {/* Subtle ghost guide lines */}
+              <path
+                d="M36 68H26C16.059 68 8 59.941 8 50C8 40.91 14.74 33.393 23.51 32.169C25.33 21.842 34.345 14 45.2 14C48.88 14 52.35 14.902 55.4 16.5C59.78 9.575 67.506 5 76.3 5C89.941 5 101 16.059 101 29.7C101 30.896 100.914 32.072 100.748 33.222C107.303 35.758 112 42.126 112 49.6C112 59.762 103.762 68 93.6 68H84"
+                stroke="currentColor"
+                strokeOpacity="0.14"
+                strokeWidth="4.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M42 47H53.2C54.9 47 56.48 47.88 57.38 49.32L59.42 52.58C60.32 54.02 61.9 54.9 63.6 54.9H78C81.314 54.9 84 57.586 84 60.9V81C84 84.314 81.314 87 78 87H42C38.686 87 36 84.314 36 81V53C36 49.686 38.686 47 42 47Z"
+                stroke="currentColor"
+                strokeOpacity="0.14"
+                strokeWidth="4.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+
+              {/* Animated monoline brand mark */}
+              <path
+                d="M36 68H26C16.059 68 8 59.941 8 50C8 40.91 14.74 33.393 23.51 32.169C25.33 21.842 34.345 14 45.2 14C48.88 14 52.35 14.902 55.4 16.5C59.78 9.575 67.506 5 76.3 5C89.941 5 101 16.059 101 29.7C101 30.896 100.914 32.072 100.748 33.222C107.303 35.758 112 42.126 112 49.6C112 59.762 103.762 68 93.6 68H84"
+                pathLength={100}
+                stroke="var(--accent)"
+                strokeWidth="4.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="splash-stroke-cloud"
+              />
+              <path
+                d="M42 47H53.2C54.9 47 56.48 47.88 57.38 49.32L59.42 52.58C60.32 54.02 61.9 54.9 63.6 54.9H78C81.314 54.9 84 57.586 84 60.9V81C84 84.314 81.314 87 78 87H42C38.686 87 36 84.314 36 81V53C36 49.686 38.686 47 42 47Z"
+                pathLength={100}
+                stroke="var(--accent)"
+                strokeWidth="4.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="splash-stroke-folder"
+              />
+            </svg>
+            <div className="mt-4 text-[16px] font-semibold tracking-[0.02em] text-slate-900">
+              MediaVault
+            </div>
+            <div className="mt-1 text-[11px] font-medium text-slate-400">
+              正在加载本地加密索引
+            </div>
+            <div className="splash-bar-track mt-4 h-[2px] w-28 overflow-hidden rounded-full">
+              <div className="splash-bar-fill h-full w-1/2 rounded-full" />
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SidebarItem({
+  icon,
+  label,
+  badge,
+  active,
+  onClick
+}: {
+  icon: React.ReactNode;
+  label: string;
+  badge?: number;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`list-item-interactive flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-[13px] font-medium ${
+        active
+          ? 'sidebar-item-active'
+          : 'border-transparent text-slate-700 hover:text-slate-900'
+      }`}
+    >
+      <span className="flex items-center gap-2">
+        {icon}
+        {label}
+      </span>
+      {badge !== undefined && badge > 0 && (
+        <span
+          className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium ${
+            active ? 'accent-soft-bg' : 'bg-slate-900/6 text-slate-600'
+          }`}
+        >
+          {badge}
+        </span>
+      )}
+    </button>
+  );
+}
+
+export default App;

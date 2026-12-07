@@ -1,0 +1,213 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  FolderSearch,
+  Play,
+  X
+} from 'lucide-react';
+import type { MediaItem } from '@shared/types';
+import { formatBytes, formatDateTime, formatDuration } from '../utils/format';
+import { useEscClose } from '../utils/escManager';
+
+interface MediaPreviewModalProps {
+  item: MediaItem;
+  hasPrev: boolean;
+  hasNext: boolean;
+  onPrev: () => void;
+  onNext: () => void;
+  onClose: () => void;
+  onReveal: (item: MediaItem) => void;
+}
+
+export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
+  item,
+  hasPrev,
+  hasNext,
+  onPrev,
+  onNext,
+  onClose,
+  onReveal
+}) => {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [videoCodecUnsupported, setVideoCodecUnsupported] = useState(false);
+
+  useEffect(() => {
+    setVideoCodecUnsupported(false);
+  }, [item.id]);
+
+  useEscClose(true, onClose);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft' && hasPrev) onPrev();
+      else if (e.key === 'ArrowRight' && hasNext) onNext();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      // Immediately release video stream handle so Cryptomator can lock cleanly
+      const v = videoRef.current;
+      if (v) {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+      }
+    };
+  }, [hasPrev, hasNext, onPrev, onNext]);
+
+  const mediaSrc = `mv-media://${item.id}`;
+  const isMissing = item.lifecycleState === 'missing';
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col bg-slate-950/92 text-white backdrop-blur-xl">
+      {/* Top Bar: pl-24 clears macOS traffic lights cleanly */}
+      <div className="titlebar-drag flex min-h-14 items-center justify-between gap-4 border-b border-white/10 bg-black/30 pl-24 pr-5 py-2.5">
+        <div className="min-w-0">
+          <div className="truncate text-[14px] font-semibold text-white">{item.fileName}</div>
+          <div className="mt-0.5 truncate text-[11px] text-white/60">
+            {item.relativePath} · {formatBytes(item.fileSize)}
+            {item.width && item.height ? ` · ${item.width}×${item.height}` : ''}
+            {item.mediaType === 'video' && item.durationSec !== null
+              ? ` · ${formatDuration(item.durationSec)}`
+              : ''}
+            {' · '}
+            {formatDateTime(item.modifiedAt)}
+          </div>
+        </div>
+
+        <div className="titlebar-no-drag flex shrink-0 items-center gap-2">
+          {!isMissing && item.mediaType === 'video' && (
+            <button
+              type="button"
+              onClick={() => void window.mediaVault.openMediaWithSystemPlayer(item.vaultId, item.id)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 text-[12px] font-medium text-white transition-colors hover:bg-white/20"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              系统播放器打开
+            </button>
+          )}
+          {!isMissing && (
+            <button
+              type="button"
+              onClick={() => onReveal(item)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 text-[12px] font-medium text-white transition-colors hover:bg-white/20"
+            >
+              <FolderSearch className="h-3.5 w-3.5" />
+              在 Finder 中显示
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            title="关闭预览 (Esc)"
+            className="inline-flex h-8 items-center gap-1 rounded-xl border border-white/15 bg-white/10 px-2.5 text-[12px] font-medium text-white transition-colors hover:bg-white/20"
+          >
+            <X className="h-3.5 w-3.5" />
+            关闭
+          </button>
+        </div>
+      </div>
+
+      {/* Main Preview Stage */}
+      <div
+        className="relative flex flex-1 items-center justify-center overflow-hidden p-8"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
+        {hasPrev && (
+          <button
+            type="button"
+            onClick={onPrev}
+            title="上一项 (←)"
+            className="absolute left-5 z-10 rounded-full border border-white/15 bg-black/55 p-2.5 text-white/85 backdrop-blur-md transition-colors hover:bg-black/80 hover:text-white"
+          >
+            <ChevronLeft className="h-5 w-5" />
+          </button>
+        )}
+
+        {isMissing ? (
+          <div className="flex max-w-md flex-col items-center rounded-2xl border border-white/15 bg-white/8 p-7 text-center backdrop-blur-md">
+            {item.hasThumbnail && (
+              <img
+                src={`mv-thumb://${item.id}`}
+                alt={item.fileName}
+                className="mb-4 max-h-56 rounded-xl object-contain opacity-85"
+              />
+            )}
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-3 py-1 text-[12px] font-medium text-amber-300">
+              <AlertTriangle className="h-3.5 w-3.5" />
+              本地原文件已删除或缺失
+            </div>
+            <p className="mt-2.5 text-[12px] leading-relaxed text-white/70">
+              当前仅保留加密缩略图与历史索引记录，无法直接播放原文件。请关闭预览并在右侧栏复制百度网盘密文路径进行恢复。
+            </p>
+          </div>
+        ) : item.mediaType === 'photo' ? (
+          <img
+            src={mediaSrc}
+            alt={item.fileName}
+            className="max-h-full max-w-full rounded-xl object-contain shadow-2xl"
+          />
+        ) : videoCodecUnsupported ? (
+          <div className="flex max-w-md flex-col items-center rounded-2xl border border-white/15 bg-white/8 p-7 text-center backdrop-blur-md">
+            {item.hasThumbnail && (
+              <img
+                src={`mv-thumb://${item.id}`}
+                alt={item.fileName}
+                className="mb-4 max-h-64 rounded-xl object-contain shadow-lg"
+              />
+            )}
+            <p className="text-[13px] font-medium text-white">
+              内置播放器暂不支持此视频编码（如 H.265 / HEVC）
+            </p>
+            <p className="mt-1 text-[12px] text-white/65">
+              可一键调用 macOS 系统播放器（QuickTime）硬件解码流畅播放。
+            </p>
+            <button
+              type="button"
+              onClick={() => void window.mediaVault.openMediaWithSystemPlayer(item.vaultId, item.id)}
+              className="btn-base btn-primary mt-4"
+            >
+              <Play className="h-3.5 w-3.5" />
+              用系统播放器打开
+            </button>
+          </div>
+        ) : (
+          <video
+            ref={videoRef}
+            key={item.id}
+            src={mediaSrc}
+            poster={item.hasThumbnail ? `mv-thumb://${item.id}` : undefined}
+            controls
+            autoPlay
+            playsInline
+            onError={() => setVideoCodecUnsupported(true)}
+            className="max-h-full max-w-full rounded-xl bg-black shadow-2xl"
+          />
+        )}
+
+        {hasNext && (
+          <button
+            type="button"
+            onClick={onNext}
+            title="下一项 (→)"
+            className="absolute right-5 z-10 rounded-full border border-white/15 bg-black/55 p-2.5 text-white/85 backdrop-blur-md transition-colors hover:bg-black/80 hover:text-white"
+          >
+            <ChevronRight className="h-5 w-5" />
+          </button>
+        )}
+      </div>
+
+      {/* Subtle Keyboard Shortcut Footer */}
+      <div className="flex items-center justify-center gap-4 pb-3 text-[11px] text-white/40">
+        <span>← / → 切换上一项或下一项</span>
+        <span>·</span>
+        <span>按 Esc 或点击空白区域关闭预览</span>
+      </div>
+    </div>
+  );
+};
