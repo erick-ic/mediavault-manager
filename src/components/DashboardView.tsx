@@ -37,6 +37,7 @@ interface DashboardViewProps {
   onStartScan: () => void;
   onPauseScan: () => void;
   onOpenLibrary: () => void;
+  onOpenMediaItem: (mediaId: string) => void;
   onOpenDuplicates: () => void;
   onOpenBatches: () => void;
   onRevealCipher: () => void;
@@ -52,6 +53,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onStartScan,
   onPauseScan,
   onOpenLibrary,
+  onOpenMediaItem,
   onOpenDuplicates,
   onOpenBatches,
   onRevealCipher
@@ -324,8 +326,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* ==================== 2. VISUAL TELEMETRY BENTO GRID ==================== */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Card A: Media Asset Composition Visual */}
-        <section className="glass-panel rounded-2xl p-5">
-          <div className="flex items-center justify-between">
+        <section className="glass-panel flex flex-col rounded-2xl p-5">
+          <div className="flex min-h-[38px] items-center justify-between">
             <div className="flex items-center gap-2.5">
               <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-900/[0.06] text-slate-600">
                 <HardDrive className="h-4 w-4" />
@@ -360,29 +362,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               )}
             </div>
 
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[12px]">
-              <div className="flex items-center gap-4">
-                <span className="inline-flex items-center gap-1.5 text-slate-700">
-                  <span className="accent-bg h-2 w-2 rounded-full" />
-                  <ImageIcon className="h-3.5 w-3.5 text-slate-400" />
-                  图片 <strong className="font-mono">{stats.photoCount}</strong>
-                  <span className="text-[11px] text-slate-400">({photoPercent}%)</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5 text-slate-700">
-                  <span className="accent-bar-secondary h-2 w-2 rounded-full" />
-                  <Film className="h-3.5 w-3.5 text-slate-400" />
-                  视频 <strong className="font-mono">{stats.videoCount}</strong>
-                  <span className="text-[11px] text-slate-400">({videoPercent}%)</span>
-                </span>
+            <div className="mt-3 grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2.5 py-2">
+                <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
+                  {stats.photoCount}
+                </div>
+                <div className="mt-0.5 flex items-center justify-center gap-1 text-[10.5px] leading-[15px] text-slate-500">
+                  <span className="accent-bg h-1.5 w-1.5 shrink-0 rounded-full" />
+                  <span>图片 ({photoPercent}%)</span>
+                </div>
               </div>
-              <span className="font-mono text-[11px] text-slate-500">
-                总计 {formatBytes(stats.totalBytes)}
-              </span>
+              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2.5 py-2">
+                <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
+                  {stats.videoCount}
+                </div>
+                <div className="mt-0.5 flex items-center justify-center gap-1 text-[10.5px] leading-[15px] text-slate-500">
+                  <span className="accent-bar-secondary h-1.5 w-1.5 shrink-0 rounded-full" />
+                  <span>视频 ({videoPercent}%)</span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2.5 py-2">
+                <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
+                  {formatBytes(stats.totalBytes)}
+                </div>
+                <div className="mt-0.5 text-[10.5px] leading-[15px] text-slate-500">总计容量</div>
+              </div>
             </div>
           </div>
 
           {/* Health Pills */}
-          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-900/6 pt-3.5 text-[11px]">
+          <div className="mt-3 flex min-h-[38px] flex-wrap items-center gap-2 border-t border-slate-900/6 pt-2.5 text-[11px]">
             {stats.missingCount > 0 ? (
               <span className="inline-flex items-center gap-1 rounded-lg bg-red-500/10 px-2.5 py-1 font-medium text-red-600">
                 <AlertTriangle className="h-3.5 w-3.5" />
@@ -408,8 +417,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </section>
 
         {/* Card B: Cloud Backup Pipeline Telemetry */}
-        <section className="glass-panel rounded-2xl p-5">
-          <div className="flex items-center justify-between">
+        <section className="glass-panel flex flex-col rounded-2xl p-5">
+          <div className="flex min-h-[38px] items-center justify-between">
             <div className="flex items-center gap-2.5">
               <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-900/[0.06] text-slate-600">
                 <GitCompareArrows className="h-4 w-4" />
@@ -448,35 +457,37 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
             <div className="mt-3 grid grid-cols-3 gap-2 text-center">
               <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2.5 py-2">
-                <div className="accent-text font-mono text-[15px] font-bold">
+                <div className="accent-text font-mono text-[15px] font-bold leading-snug">
                   {stats.backedUpCount}
                 </div>
-                <div className="text-[10.5px] text-slate-500">已上传百度网盘</div>
+                <div className="mt-0.5 text-[10.5px] leading-[15px] text-slate-500">已上传百度网盘</div>
               </div>
               <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2.5 py-2">
                 <div
-                  className={`font-mono text-[15px] font-bold ${
+                  className={`font-mono text-[15px] font-bold leading-snug ${
                     stats.unbackedUpCount > 0 ? 'text-amber-600' : 'text-slate-900'
                   }`}
                 >
                   {stats.unbackedUpCount}
                 </div>
-                <div className="text-[10.5px] text-slate-500">
+                <div className="mt-0.5 text-[10.5px] leading-[15px] text-slate-500">
                   待备份 ({formatBytes(stats.unbackedUpBytes)})
                 </div>
               </div>
               <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2.5 py-2">
-                <div className="font-mono text-[15px] font-bold text-slate-900">
+                <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
                   {stats.pendingBatchCount}
                 </div>
-                <div className="text-[10.5px] text-slate-500">
+                <div className="mt-0.5 text-[10.5px] leading-[15px] text-slate-500">
                   {stats.inBatchCount > 0 ? `待确认批次 (${stats.inBatchCount} 项)` : '待确认批次'}
                 </div>
               </div>
             </div>
+          </div>
 
-            {stats.unbackedUpCount > 0 && (
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-900/6 pt-2.5 text-[11px] text-slate-500">
+          <div className="mt-3 flex min-h-[38px] flex-wrap items-center justify-between gap-2 border-t border-slate-900/6 pt-2.5 text-[11px] text-slate-500">
+            {stats.unbackedUpCount > 0 ? (
+              <>
                 <span>
                   {isUnlocked
                     ? `有 ${stats.unbackedUpCount} 项待备份：在 Cryptomator 锁定后可前往生成网盘上传批次`
@@ -492,7 +503,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <ArrowRight className="h-3 w-3" />
                   </button>
                 )}
-              </div>
+              </>
+            ) : stats.inBatchCount > 0 ? (
+              <span>已有 {stats.inBatchCount} 项进入待确认批次，上传网盘后请及时确认</span>
+            ) : stats.totalCount > 0 ? (
+              <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/10 px-2.5 py-1 font-medium text-emerald-700">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                所有本地媒体均已完成云端备份
+              </span>
+            ) : (
+              <span>解锁并刷新图库索引后即可追踪密文备份进度</span>
             )}
           </div>
         </section>
@@ -543,7 +563,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={onOpenLibrary}
+                  onClick={() => {
+                    if (recentPreviewVisible) {
+                      onOpenMediaItem(item.id);
+                    } else {
+                      onOpenLibrary();
+                    }
+                  }}
                   title={recentPreviewVisible ? item.relativePath : '已开启防窥模糊，点击进入媒体图库'}
                   className="glass-card-interactive group relative aspect-square overflow-hidden rounded-xl border border-white/80 bg-slate-100"
                 >

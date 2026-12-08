@@ -64,12 +64,70 @@ export class EncryptedThumbnailStore {
     }
   }
 
-  delete(mediaId: string): void {
+  delete(mediaId: string): boolean {
     this.memCache.delete(mediaId);
     const target = this.filePathFor(mediaId);
     if (fs.existsSync(target)) {
       fs.unlinkSync(target);
+      return true;
     }
+    return false;
+  }
+
+  deleteMany(mediaIds: Iterable<string>): number {
+    let deleted = 0;
+    for (const id of mediaIds) {
+      try {
+        if (this.delete(id)) {
+          deleted += 1;
+        }
+      } catch (err) {
+        safeLog.error('ThumbnailStore', 'Failed to delete thumbnail file', err);
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * Removes orphaned encrypted thumbnail files (`.enc` / `.enc.tmp`) whose media IDs
+   * no longer exist in the database.
+   */
+  pruneOrphans(validMediaIds: Set<string>): number {
+    if (!fs.existsSync(this.dirPath)) return 0;
+    let removed = 0;
+    try {
+      const entries = fs.readdirSync(this.dirPath, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const name = entry.name;
+        if (name.endsWith('.enc.tmp')) {
+          try {
+            fs.unlinkSync(path.join(this.dirPath, name));
+            removed += 1;
+          } catch {
+            // Ignore transient unlink errors
+          }
+          continue;
+        }
+        if (!name.endsWith('.enc')) continue;
+        const mediaId = name.slice(0, -4);
+        if (!validMediaIds.has(mediaId)) {
+          this.memCache.delete(mediaId);
+          try {
+            fs.unlinkSync(path.join(this.dirPath, name));
+            removed += 1;
+          } catch (err) {
+            safeLog.error('ThumbnailStore', 'Failed to remove orphaned thumbnail', err);
+          }
+        }
+      }
+      if (removed > 0) {
+        safeLog.info('ThumbnailStore', 'Pruned orphaned encrypted thumbnails', { removed });
+      }
+    } catch (err) {
+      safeLog.error('ThumbnailStore', 'Failed to scan thumbnail directory for orphans', err);
+    }
+    return removed;
   }
 
   /**

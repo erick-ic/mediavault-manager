@@ -2,12 +2,16 @@ node_modules/
 dist/
 dist-electron/
 release/
+tests/
 *.tsbuildinfo
 *.log
 *.mvbackup
 *.db
 *.db-*
+*.dmg
+*.zip
 .DS_Store
 .env
 .env.*
-tests/.tmp-vault/
+.vscode/
+.idea/

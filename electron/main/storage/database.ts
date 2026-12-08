@@ -224,6 +224,21 @@ export class VaultDatabase {
     if (!cols.some((c) => c.name === 'last_batch_id')) {
       this.db.exec(`ALTER TABLE media_items ADD COLUMN last_batch_id TEXT`);
     }
+
+    const vaultCols = this.db.prepare(`PRAGMA table_info(vaults)`).all() as Array<{ name: string }>;
+    if (!vaultCols.some((c) => c.name === 'sort_order')) {
+      this.db.exec(`ALTER TABLE vaults ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`);
+      const existing = this.db
+        .prepare(`SELECT id FROM vaults ORDER BY created_at ASC`)
+        .all() as Array<{ id: string }>;
+      const initStmt = this.db.prepare(`UPDATE vaults SET sort_order = ? WHERE id = ?`);
+      const initTx = this.db.transaction(() => {
+        existing.forEach((row, index) => {
+          initStmt.run(index, row.id);
+        });
+      });
+      initTx();
+    }
   }
 
   // ---- Vaults ----
@@ -232,7 +247,7 @@ export class VaultDatabase {
     const rows = this.db
       .prepare(
         `SELECT id, name, cipher_root_path, mount_point_path, last_plain_scan_at, last_cipher_scan_at, created_at
-         FROM vaults ORDER BY created_at ASC`
+         FROM vaults ORDER BY sort_order ASC, created_at ASC`
       )
       .all() as Array<Record<string, unknown>>;
     return rows.map(this.mapVaultRow);
@@ -251,12 +266,16 @@ export class VaultDatabase {
   createVault(input: CreateVaultInput): VaultRecord {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    const maxRow = this.db
+      .prepare(`SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM vaults`)
+      .get() as { max_order: number };
+    const nextOrder = (maxRow?.max_order ?? -1) + 1;
     this.db
       .prepare(
-        `INSERT INTO vaults (id, name, cipher_root_path, mount_point_path, created_at)
-         VALUES (?, ?, ?, ?, ?)`
+        `INSERT INTO vaults (id, name, cipher_root_path, mount_point_path, sort_order, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(id, input.name.trim(), input.cipherRootPath.trim(), input.mountPointPath.trim(), now);
+      .run(id, input.name.trim(), input.cipherRootPath.trim(), input.mountPointPath.trim(), nextOrder, now);
     return this.getVault(id)!;
   }
 
@@ -273,6 +292,38 @@ export class VaultDatabase {
 
   removeVault(id: string): void {
     this.db.prepare(`DELETE FROM vaults WHERE id = ?`).run(id);
+  }
+
+  reorderVaults(orderedIds: string[]): void {
+    const stmt = this.db.prepare(`UPDATE vaults SET sort_order = ? WHERE id = ?`);
+    const tx = this.db.transaction((ids: string[]) => {
+      ids.forEach((id, index) => {
+        stmt.run(index, id);
+      });
+    });
+    tx(orderedIds);
+  }
+
+  listMediaIdsByVault(vaultId: string): string[] {
+    const rows = this.db
+      .prepare(`SELECT id FROM media_items WHERE vault_id = ?`)
+      .all(vaultId) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
+  }
+
+  getAllMediaIdSet(): Set<string> {
+    const rows = this.db
+      .prepare(`SELECT id FROM media_items`)
+      .all() as Array<{ id: string }>;
+    return new Set(rows.map((r) => r.id));
+  }
+
+  vacuum(): void {
+    try {
+      this.db.exec('VACUUM');
+    } catch (err) {
+      safeLog.error('Database', 'VACUUM skipped', err);
+    }
   }
 
   updateVaultPlainScanTimestamp(vaultId: string, isoTime: string): void {
@@ -513,7 +564,7 @@ export class VaultDatabase {
       `SELECT id, relative_path FROM media_items WHERE id = ? AND vault_id = ?`
     );
     const updateStmt = this.db.prepare(
-      `UPDATE media_items SET lifecycle_state = 'deleted' WHERE id = ? AND vault_id = ?`
+      `UPDATE media_items SET lifecycle_state = 'deleted', has_thumbnail = 0 WHERE id = ? AND vault_id = ?`
     );
     const eventStmt = this.db.prepare(`
       INSERT INTO media_events (id, vault_id, media_id, event_type, old_path, new_path, occurred_at)
@@ -542,7 +593,7 @@ export class VaultDatabase {
        WHERE id = ? AND vault_id = ? AND lifecycle_state = 'missing'`
     );
     const updateStmt = this.db.prepare(
-      `UPDATE media_items SET lifecycle_state = 'deleted' WHERE id = ? AND vault_id = ?`
+      `UPDATE media_items SET lifecycle_state = 'deleted', has_thumbnail = 0 WHERE id = ? AND vault_id = ?`
     );
     const eventStmt = this.db.prepare(`
       INSERT INTO media_events (id, vault_id, media_id, event_type, old_path, new_path, occurred_at)

@@ -14,6 +14,7 @@ const api: MediaVaultAPI = {
   addVault: (input: CreateVaultInput) => ipcRenderer.invoke('vault:add', input),
   updateVault: (input: UpdateVaultInput) => ipcRenderer.invoke('vault:update', input),
   removeVault: (vaultId: string) => ipcRenderer.invoke('vault:remove', vaultId),
+  reorderVaults: (orderedIds: string[]) => ipcRenderer.invoke('vault:reorder', orderedIds),
   refreshVaultStatus: (vaultId: string) => ipcRenderer.invoke('vault:refresh-status', vaultId),
 
   pickDirectory: (title: string) => ipcRenderer.invoke('dialog:pick-directory', title),
@@ -51,8 +52,8 @@ const api: MediaVaultAPI = {
   setMediaTags: (mediaId: string, tagIds: string[]) =>
     ipcRenderer.invoke('media:set-tags', mediaId, tagIds),
   getDuplicateGroups: (vaultId: string) => ipcRenderer.invoke('media:duplicates', vaultId),
-  deleteMediaFiles: (vaultId: string, mediaIds: string[]) =>
-    ipcRenderer.invoke('media:delete-files', vaultId, mediaIds),
+  deleteMediaFiles: (vaultId: string, mediaIds: string[], mode: 'trash' | 'unlink' = 'trash') =>
+    ipcRenderer.invoke('media:delete-files', vaultId, mediaIds, mode),
   dismissMissingMedia: (vaultId: string, mediaIds: string[]) =>
     ipcRenderer.invoke('media:dismiss-missing', vaultId, mediaIds),
 

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpDown,
   Check,
-  ChevronsUpDown,
   CloudUpload,
   Copy,
   FileWarning,
@@ -28,6 +28,7 @@ import {
 import type {
   AppSettings,
   CreateVaultInput,
+  DeleteMediaResult,
   DuplicateGroup,
   MediaFilterCategory,
   MediaItem,
@@ -95,6 +96,29 @@ function readInitialSettings(): AppSettings {
   }
 }
 
+const ACTIVE_VAULT_STORAGE_KEY = 'mediavault.activeVaultId';
+
+function readSavedActiveVaultId(): string | null {
+  try {
+    const id = window.localStorage.getItem(ACTIVE_VAULT_STORAGE_KEY);
+    return id && id.trim() ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveActiveVaultId(id: string | null) {
+  try {
+    if (id) {
+      window.localStorage.setItem(ACTIVE_VAULT_STORAGE_KEY, id);
+    } else {
+      window.localStorage.removeItem(ACTIVE_VAULT_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function cacheThemePreferences(s: AppSettings) {
   try {
     window.localStorage.setItem('mediavault.themeMode', s.themeMode);
@@ -146,10 +170,12 @@ export function App() {
   const [showPauseBtn, setShowPauseBtn] = useState(false);
   const [category, setCategory] = useState<MediaFilterCategory>('all');
   const [activeTagId, setActiveTagId] = useState<string | null>(null);
+  const [focusMediaId, setFocusMediaId] = useState<string | null>(null);
 
   const [stats, setStats] = useState<VaultStats>(EMPTY_STATS);
   const [tags, setTags] = useState<TagRecord[]>([]);
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
+  const [recentMediaItems, setRecentMediaItems] = useState<MediaItem[]>([]);
   const [mediaTotal, setMediaTotal] = useState(0);
   const [displayedCategory, setDisplayedCategory] = useState<MediaFilterCategory>('all');
   const [displayedTagId, setDisplayedTagId] = useState<string | null>(null);
@@ -172,30 +198,50 @@ export function App() {
   const [removingVault, setRemovingVault] = useState<VaultWithStatus | null>(null);
   const [deletingTag, setDeletingTag] = useState<TagRecord | null>(null);
   const [sidebarTagInput, setSidebarTagInput] = useState('');
-  const [vaultMenuOpen, setVaultMenuOpen] = useState(false);
-  const vaultMenuRef = useRef<HTMLDivElement | null>(null);
+  const [vaultSortMenuOpen, setVaultSortMenuOpen] = useState(false);
+  const vaultSortMenuRef = useRef<HTMLDivElement | null>(null);
+  const [draggingVaultId, setDraggingVaultId] = useState<string | null>(null);
+  const [dragOverVault, setDragOverVault] = useState<{
+    id: string;
+    position: 'before' | 'after';
+  } | null>(null);
   const mediaReqSeqRef = useRef(0);
+  const recentReqSeqRef = useRef(0);
   const dupReqSeqRef = useRef(0);
 
-  useEscClose(vaultMenuOpen, () => setVaultMenuOpen(false));
+  useEscClose(vaultSortMenuOpen, () => setVaultSortMenuOpen(false));
 
   useEffect(() => {
-    if (!vaultMenuOpen) return;
+    if (!vaultSortMenuOpen) return;
     const onMouseDown = (e: MouseEvent) => {
-      if (vaultMenuRef.current && !vaultMenuRef.current.contains(e.target as Node)) {
-        setVaultMenuOpen(false);
+      if (vaultSortMenuRef.current && !vaultSortMenuRef.current.contains(e.target as Node)) {
+        setVaultSortMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', onMouseDown);
     return () => {
       window.removeEventListener('mousedown', onMouseDown);
     };
-  }, [vaultMenuOpen]);
+  }, [vaultSortMenuOpen]);
 
-  const activeVault = useMemo(
-    () => vaults.find((v) => v.id === activeVaultId) ?? null,
+  const activeVaultIndex = useMemo(
+    () => (activeVaultId ? vaults.findIndex((v) => v.id === activeVaultId) : -1),
     [vaults, activeVaultId]
   );
+
+  const activeVault = activeVaultIndex >= 0 ? vaults[activeVaultIndex] : null;
+
+  // Ensure the active vault card is always scrolled cleanly into view (e.g. on refresh/sort)
+  useEffect(() => {
+    if (!activeVaultId) return;
+    const raf = requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>(
+        `[data-vault-id="${CSS.escape(activeVaultId)}"]`
+      );
+      el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeVaultId, vaults]);
 
   const activeTag = useMemo(
     () => tags.find((t) => t.id === displayedTagId) ?? null,
@@ -206,8 +252,9 @@ export function App() {
     const list = await window.mediaVault.listVaults();
     setVaults(list);
     setActiveVaultId((prev) => {
-      if (prev && list.some((v) => v.id === prev)) return prev;
-      return list[0]?.id ?? null;
+      const next = prev && list.some((v) => v.id === prev) ? prev : (list[0]?.id ?? null);
+      saveActiveVaultId(next);
+      return next;
     });
   }, []);
 
@@ -268,6 +315,28 @@ export function App() {
     }
   }, [activeVault, category, activeTagId, search, sortBy, sortOrder]);
 
+  const loadRecentMedia = useCallback(async () => {
+    if (!activeVault || activeVault.lockState !== 'unlocked') {
+      setRecentMediaItems([]);
+      return;
+    }
+
+    const reqId = ++recentReqSeqRef.current;
+    const res = await window.mediaVault.queryMedia({
+      vaultId: activeVault.id,
+      category: 'all',
+      tagId: null,
+      search: '',
+      sortBy: 'modifiedAt',
+      sortOrder: 'desc',
+      limit: 8,
+      offset: 0
+    });
+    if (recentReqSeqRef.current === reqId) {
+      setRecentMediaItems(res.items);
+    }
+  }, [activeVault]);
+
   const loadDuplicates = useCallback(async () => {
     if (!activeVault || activeVault.lockState !== 'unlocked') {
       setDuplicateGroups([]);
@@ -296,13 +365,13 @@ export function App() {
   }, [activeVault]);
 
   const refreshAll = useCallback(async () => {
-    await loadStatsAndTags();
+    await Promise.all([loadStatsAndTags(), loadRecentMedia()]);
     if (section === 'duplicates') {
       await loadDuplicates();
     } else {
       await loadMedia();
     }
-  }, [loadStatsAndTags, loadDuplicates, loadMedia, section]);
+  }, [loadStatsAndTags, loadRecentMedia, loadDuplicates, loadMedia, section]);
 
   useEffect(() => {
     let cancelled = false;
@@ -323,16 +392,23 @@ export function App() {
         setSettings(loadedSettings);
         setVaults(loadedVaults);
 
-        const firstVault = loadedVaults[0] ?? null;
-        if (firstVault) {
-          setActiveVaultId(firstVault.id);
+        const savedVaultId = readSavedActiveVaultId();
+        const initialVault =
+          (savedVaultId ? loadedVaults.find((v) => v.id === savedVaultId) : null) ??
+          loadedVaults[0] ??
+          null;
+        if (initialVault) {
+          setActiveVaultId(initialVault.id);
+          saveActiveVaultId(initialVault.id);
           const [initialStats, initialTags] = await Promise.all([
-            window.mediaVault.getVaultStats(firstVault.id),
-            window.mediaVault.listTags(firstVault.id)
+            window.mediaVault.getVaultStats(initialVault.id),
+            window.mediaVault.listTags(initialVault.id)
           ]);
           if (cancelled) return;
           setStats(initialStats);
           setTags(initialTags);
+        } else {
+          saveActiveVaultId(null);
         }
 
         const remaining = targetDurationMs - (Date.now() - startedAt);
@@ -492,6 +568,10 @@ export function App() {
   }, [loadStatsAndTags]);
 
   useEffect(() => {
+    void loadRecentMedia();
+  }, [loadRecentMedia]);
+
+  useEffect(() => {
     if (section === 'duplicates') {
       void loadDuplicates();
     } else {
@@ -514,6 +594,7 @@ export function App() {
       setVaults((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
       if (updated.id === activeVaultId && updated.lockState !== 'unlocked') {
         setMediaItems([]);
+        setRecentMediaItems([]);
         setMediaTotal(0);
         setDuplicateGroups([]);
       }
@@ -533,6 +614,7 @@ export function App() {
       const created = await window.mediaVault.addVault(input);
       setVaults((prev) => [...prev, created]);
       setActiveVaultId(created.id);
+      saveActiveVaultId(created.id);
     }
   };
 
@@ -542,10 +624,50 @@ export function App() {
     await window.mediaVault.removeVault(targetId);
     setRemovingVault(null);
     setMediaItems([]);
+    setRecentMediaItems([]);
     setMediaTotal(0);
     setDuplicateGroups([]);
     setStats(EMPTY_STATS);
     await loadVaults();
+  };
+
+  const applyVaultOrder = useCallback(async (nextVaults: VaultWithStatus[]) => {
+    setVaults(nextVaults);
+    await window.mediaVault.reorderVaults(nextVaults.map((v) => v.id));
+  }, []);
+
+  const handleSortVaults = (mode: 'unlocked_first' | 'name_asc' | 'name_desc' | 'created_asc') => {
+    const stateWeight = (state: VaultWithStatus['lockState']) =>
+      state === 'unlocked' ? 0 : state === 'locked' ? 1 : 2;
+    const cmpName = (a: VaultWithStatus, b: VaultWithStatus) =>
+      a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' });
+
+    const next = [...vaults].sort((a, b) => {
+      if (mode === 'unlocked_first') {
+        const diff = stateWeight(a.lockState) - stateWeight(b.lockState);
+        return diff !== 0 ? diff : cmpName(a, b);
+      }
+      if (mode === 'name_asc') return cmpName(a, b);
+      if (mode === 'name_desc') return cmpName(b, a);
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+    setVaultSortMenuOpen(false);
+    void applyVaultOrder(next);
+  };
+
+  const handleDropVault = (targetId: string, position: 'before' | 'after') => {
+    if (!draggingVaultId || draggingVaultId === targetId) return;
+    const fromIdx = vaults.findIndex((v) => v.id === draggingVaultId);
+    if (fromIdx < 0) return;
+    const next = [...vaults];
+    const [moved] = next.splice(fromIdx, 1);
+    const targetIdx = next.findIndex((v) => v.id === targetId);
+    if (targetIdx < 0) return;
+    const insertIdx = position === 'before' ? targetIdx : targetIdx + 1;
+    next.splice(insertIdx, 0, moved);
+    setDraggingVaultId(null);
+    setDragOverVault(null);
+    void applyVaultOrder(next);
   };
 
   const handleStartScan = async (forceRebuild = false) => {
@@ -611,11 +733,15 @@ export function App() {
     await refreshAll();
   };
 
-  const handleConfirmDeleteDuplicates = async (mediaIds: string[]) => {
-    if (!activeVault) return;
-    await window.mediaVault.deleteMediaFiles(activeVault.id, mediaIds);
-    await loadStatsAndTags();
+  const handleConfirmDeleteDuplicates = async (
+    mediaIds: string[],
+    mode: 'trash' | 'unlink' = 'trash'
+  ): Promise<DeleteMediaResult> => {
+    if (!activeVault) return { deletedIds: [], failedIds: mediaIds };
+    const res = await window.mediaVault.deleteMediaFiles(activeVault.id, mediaIds, mode);
+    await Promise.all([loadStatsAndTags(), loadRecentMedia()]);
     await loadDuplicates();
+    return res;
   };
 
   const isScanning =
@@ -656,10 +782,75 @@ export function App() {
         </div>
 
         {/* Vault Selector */}
-        <div className="px-3 pb-3">
+        <div className="border-b border-slate-900/6 px-3 pb-2.5">
           <div className="flex items-center justify-between px-1 pb-1.5">
-            <span className="text-[11px] font-medium text-slate-500">加密保险库</span>
-            <div className="flex items-center gap-0.5">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-medium text-slate-500">加密保险库</span>
+              {vaults.length > 0 && (
+                <span
+                  title={
+                    activeVaultIndex >= 0
+                      ? `当前选中第 ${activeVaultIndex + 1} 个，共 ${vaults.length} 个保险库`
+                      : `共 ${vaults.length} 个保险库`
+                  }
+                  className="rounded-full bg-slate-900/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none tabular-nums text-slate-500"
+                >
+                  {activeVaultIndex >= 0 ? `${activeVaultIndex + 1}/${vaults.length}` : vaults.length}
+                </span>
+              )}
+            </div>
+            <div ref={vaultSortMenuRef} className="relative flex items-center gap-0.5">
+              {vaults.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setVaultSortMenuOpen((v) => !v)}
+                    title="排序保险库（也支持直接拖拽卡片）"
+                    className={`rounded-lg p-1 transition-colors ${
+                      vaultSortMenuOpen
+                        ? 'bg-white/85 text-slate-900'
+                        : 'text-slate-500 hover:bg-white/70 hover:text-slate-900'
+                    }`}
+                  >
+                    <ArrowUpDown className="h-3.5 w-3.5" />
+                  </button>
+                  {vaultSortMenuOpen && (
+                    <div className="glass-modal absolute right-0 top-full z-40 mt-1.5 w-40 overflow-hidden rounded-xl p-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleSortVaults('unlocked_first')}
+                        className="list-item-interactive flex w-full items-center rounded-lg px-2 py-1.5 text-left text-[12px] text-slate-700 hover:text-slate-900"
+                      >
+                        已解锁优先
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSortVaults('name_asc')}
+                        className="list-item-interactive flex w-full items-center rounded-lg px-2 py-1.5 text-left text-[12px] text-slate-700 hover:text-slate-900"
+                      >
+                        按名称 A → Z
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSortVaults('name_desc')}
+                        className="list-item-interactive flex w-full items-center rounded-lg px-2 py-1.5 text-left text-[12px] text-slate-700 hover:text-slate-900"
+                      >
+                        按名称 Z → A
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSortVaults('created_asc')}
+                        className="list-item-interactive flex w-full items-center rounded-lg px-2 py-1.5 text-left text-[12px] text-slate-700 hover:text-slate-900"
+                      >
+                        按添加时间
+                      </button>
+                      <div className="mt-1 border-t border-slate-900/6 px-2 pt-1.5 pb-0.5 text-[10px] text-slate-400">
+                        也可直接拖动卡片排序
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
               {activeVault && (
                 <>
                   <button
@@ -696,113 +887,131 @@ export function App() {
               </button>
             </div>
           </div>
-          {vaults.length > 0 && activeVault ? (
-            <div ref={vaultMenuRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setVaultMenuOpen((v) => !v)}
-                className={`group flex w-full items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition-all ${
-                  vaultMenuOpen
-                    ? 'accent-selected bg-white/85'
-                    : 'border-slate-900/8 bg-white/60 hover:bg-white/85'
-                }`}
-              >
-                <div className="accent-soft-bg relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
-                  {activeVault.lockState === 'unlocked' ? (
-                    <LockOpen className="h-4 w-4" />
-                  ) : (
-                    <Lock className="h-4 w-4" />
-                  )}
-                  <span
-                    className={`status-dot absolute -bottom-0.5 -right-0.5 !h-2.5 !w-2.5 ${
-                      activeVault.lockState === 'unlocked'
-                        ? 'status-dot--unlocked'
-                        : activeVault.lockState === 'locked'
-                          ? 'status-dot--locked'
-                          : 'status-dot--missing'
-                    }`}
-                  />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[13px] font-semibold leading-tight text-slate-900">
-                      {activeVault.name}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium leading-none ${
-                        activeVault.lockState === 'unlocked'
-                          ? 'bg-emerald-500/12 text-emerald-700'
-                          : activeVault.lockState === 'locked'
-                            ? 'bg-amber-500/15 text-amber-700'
-                            : 'bg-red-500/12 text-red-600'
-                      }`}
-                    >
-                      {activeVault.lockState === 'unlocked'
-                        ? '已解锁'
-                        : activeVault.lockState === 'locked'
-                          ? '已锁定'
-                          : '路径异常'}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
-                    {activeVault.lockState === 'unlocked'
-                      ? activeVault.mountPointPath
-                      : '隐私防护中'}
-                  </div>
-                </div>
-                <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-slate-400 transition-colors group-hover:text-slate-600" />
-              </button>
-
-              {vaultMenuOpen && (
-                <div className="glass-modal absolute left-0 right-0 top-full z-40 mt-1.5 overflow-hidden rounded-xl p-1.5">
-                  <div className="max-h-[94px] space-y-0.5 overflow-y-auto">
-                    {vaults.map((v) => {
-                      const isCurrent = v.id === activeVault.id;
-                      return (
-                        <button
-                          key={v.id}
-                          type="button"
-                          onClick={() => {
-                            setActiveVaultId(v.id);
-                            setVaultMenuOpen(false);
-                          }}
-                          className={`list-item-interactive flex h-[30px] w-full items-center gap-2 rounded-lg px-2 text-left text-[12px] ${
-                            isCurrent
-                              ? 'accent-soft-bg font-semibold'
-                              : 'text-slate-700 hover:text-slate-900'
-                          }`}
-                        >
-                          <span
-                            className={`h-2 w-2 shrink-0 rounded-full ${
-                              v.lockState === 'unlocked'
-                                ? 'bg-emerald-500'
-                                : v.lockState === 'locked'
-                                  ? 'bg-amber-500'
-                                  : 'bg-red-500'
-                            }`}
-                          />
-                          <span className="min-w-0 flex-1 truncate">{v.name}</span>
-                          {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="mt-1 border-t border-slate-900/6 pt-1">
+          {vaults.length > 0 ? (
+            <div className="max-h-[150px] space-y-1 overflow-y-auto p-0.5">
+              {vaults.map((v) => {
+                const isCurrent = v.id === activeVault?.id;
+                const isDragging = draggingVaultId === v.id;
+                const dropIndicator =
+                  dragOverVault && dragOverVault.id === v.id && draggingVaultId !== v.id
+                    ? dragOverVault.position
+                    : null;
+                return (
+                  <div key={v.id} data-vault-id={v.id} className="relative">
+                    {dropIndicator === 'before' && (
+                      <div className="accent-bg pointer-events-none absolute -top-1 left-2 right-2 z-10 h-0.5 rounded-full" />
+                    )}
                     <button
                       type="button"
-                      onClick={() => {
-                        setVaultMenuOpen(false);
-                        setEditingVault(null);
-                        setShowVaultModal(true);
+                      draggable={vaults.length > 1}
+                      onDragStart={(e) => {
+                        setDraggingVaultId(v.id);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', v.id);
                       }}
-                      className="list-item-interactive flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-[12px] font-medium text-slate-600 hover:text-slate-900"
+                      onDragOver={(e) => {
+                        if (!draggingVaultId || draggingVaultId === v.id) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const position =
+                          e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                        setDragOverVault((prev) =>
+                          prev?.id === v.id && prev.position === position
+                            ? prev
+                            : { id: v.id, position }
+                        );
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setDragOverVault((prev) => (prev?.id === v.id ? null : prev));
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const position =
+                          dragOverVault?.id === v.id ? dragOverVault.position : 'after';
+                        handleDropVault(v.id, position);
+                      }}
+                      onDragEnd={() => {
+                        setDraggingVaultId(null);
+                        setDragOverVault(null);
+                      }}
+                      onClick={() => {
+                        if (v.id !== activeVaultId) {
+                          setSearch('');
+                          setActiveTagId(null);
+                          setFocusMediaId(null);
+                        }
+                        setActiveVaultId(v.id);
+                        saveActiveVaultId(v.id);
+                      }}
+                      className={`group flex h-[46px] w-full items-center gap-2 rounded-xl border px-2 text-left transition-all ${
+                        isCurrent
+                          ? 'accent-selected bg-white/85'
+                          : 'border-slate-900/8 bg-white/45 hover:border-slate-900/12 hover:bg-white/80'
+                      } ${isDragging ? 'opacity-45' : ''}`}
                     >
-                      <Plus className="h-3.5 w-3.5" />
-                      添加新保险库
+                      <div
+                        className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                          isCurrent
+                            ? 'accent-soft-bg'
+                            : 'bg-slate-900/[0.05] text-slate-500 group-hover:bg-slate-900/[0.08] group-hover:text-slate-700'
+                        }`}
+                      >
+                        {v.lockState === 'unlocked' ? (
+                          <LockOpen className="h-3.5 w-3.5" />
+                        ) : (
+                          <Lock className="h-3.5 w-3.5" />
+                        )}
+                        <span
+                          className={`status-dot absolute -bottom-0.5 -right-0.5 !h-2.5 !w-2.5 ${
+                            v.lockState === 'unlocked'
+                              ? 'status-dot--unlocked'
+                              : v.lockState === 'locked'
+                                ? 'status-dot--locked'
+                                : 'status-dot--missing'
+                          }`}
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`truncate text-[13px] leading-tight ${
+                              isCurrent
+                                ? 'font-semibold text-slate-900'
+                                : 'font-medium text-slate-700 group-hover:text-slate-900'
+                            }`}
+                          >
+                            {v.name}
+                          </span>
+                          <span
+                            className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium leading-none ${
+                              v.lockState === 'unlocked'
+                                ? 'bg-emerald-500/12 text-emerald-700'
+                                : v.lockState === 'locked'
+                                  ? 'bg-amber-500/15 text-amber-700'
+                                  : 'bg-red-500/12 text-red-600'
+                            }`}
+                          >
+                            {v.lockState === 'unlocked'
+                              ? '已解锁'
+                              : v.lockState === 'locked'
+                                ? '已锁定'
+                                : '路径异常'}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+                          {v.lockState === 'unlocked' ? v.mountPointPath : '隐私防护中'}
+                        </div>
+                      </div>
                     </button>
+                    {dropIndicator === 'after' && (
+                      <div className="accent-bg pointer-events-none absolute -bottom-1 left-2 right-2 z-10 h-0.5 rounded-full" />
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })}
             </div>
           ) : (
             <button
@@ -817,7 +1026,7 @@ export function App() {
         </div>
 
         {/* Navigation Links */}
-        <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-2">
+        <nav className="flex-1 space-y-3.5 overflow-y-auto px-3 py-2.5">
           <div>
             <SidebarItem
               icon={<LayoutDashboard className="h-4 w-4" />}
@@ -936,7 +1145,7 @@ export function App() {
                       setSection('library');
                       setActiveTagId(tag.id);
                     }}
-                    className={`list-item-interactive flex flex-1 items-center justify-between rounded-xl border px-2.5 py-1.5 text-[13px] font-medium ${
+                    className={`list-item-interactive flex h-8 flex-1 items-center justify-between rounded-xl border px-2.5 text-[13px] font-medium ${
                       section === 'library' && activeTagId === tag.id
                         ? 'sidebar-item-active'
                         : 'border-transparent text-slate-700 hover:text-slate-900'
@@ -953,7 +1162,7 @@ export function App() {
                     </span>
                     {tag.mediaCount > 0 && (
                       <span
-                        className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium ${
+                        className={`inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[11px] font-medium leading-none tabular-nums ${
                           section === 'library' && activeTagId === tag.id
                             ? 'accent-soft-bg'
                             : 'bg-slate-900/6 text-slate-600'
@@ -975,7 +1184,7 @@ export function App() {
               ))}
             </div>
             <form
-              className="sidebar-tag-form mt-0.5 flex items-center gap-2 rounded-xl border border-transparent px-2.5 py-1.5 transition-all"
+              className="sidebar-tag-form mt-0.5 flex h-8 items-center gap-2 rounded-xl border border-transparent px-2.5 transition-all"
               onSubmit={(e) => {
                 e.preventDefault();
                 const trimmed = sidebarTagInput.trim();
@@ -1022,7 +1231,7 @@ export function App() {
         </nav>
 
         {/* Bottom Settings Entry */}
-        <div className="border-t border-slate-900/6 p-3">
+        <div className="border-t border-slate-900/6 px-3 py-2">
           <SidebarItem
             icon={<SettingsIcon className="h-4 w-4" />}
             label="设置"
@@ -1073,9 +1282,7 @@ export function App() {
               vault={activeVault}
               stats={stats}
               recentItems={
-                activeVault.lockState === 'unlocked'
-                  ? mediaItems.filter((i) => i.lifecycleState === 'active').slice(0, 8)
-                  : []
+                activeVault.lockState === 'unlocked' ? recentMediaItems : []
               }
               isScanning={isScanning}
               syncSpinning={syncSpinning}
@@ -1086,6 +1293,13 @@ export function App() {
                 setSection('library');
                 setActiveTagId(null);
                 setCategory('all');
+              }}
+              onOpenMediaItem={(mediaId) => {
+                setSearch('');
+                setActiveTagId(null);
+                setCategory('all');
+                setFocusMediaId(mediaId);
+                setSection('library');
               }}
               onOpenDuplicates={() => {
                 setSection('duplicates');
@@ -1099,12 +1313,15 @@ export function App() {
             />
           ) : section === 'library' ? (
             <MediaLibraryView
+              key={activeVault.id}
               vault={activeVault}
               category={displayedCategory}
               dotColors={settings.dotColors}
               activeTag={activeTag}
               allTags={tags}
               items={mediaItems}
+              focusMediaId={focusMediaId}
+              onConsumeFocusMedia={() => setFocusMediaId(null)}
               total={mediaTotal}
               loading={mediaLoading}
               search={search}
@@ -1137,6 +1354,7 @@ export function App() {
             />
           ) : section === 'duplicates' ? (
             <DuplicatesView
+              key={activeVault.id}
               vault={activeVault}
               groups={duplicateGroups}
               loading={duplicatesLoading}
@@ -1149,12 +1367,24 @@ export function App() {
             />
           ) : section === 'batches' ? (
             <ChangeBatchesView
+              key={activeVault.id}
               vault={activeVault}
               onBatchesChanged={refreshAll}
               onRefreshVault={handleRefreshVault}
+              onRevealMedia={(item) =>
+                void window.mediaVault.revealMediaInFinder(activeVault.id, item.id)
+              }
+              onOpenMediaItem={(mediaId, lifecycleState) => {
+                setSearch('');
+                setActiveTagId(null);
+                setCategory(lifecycleState === 'missing' ? 'missing' : 'all');
+                setFocusMediaId(mediaId);
+                setSection('library');
+              }}
             />
           ) : (
             <RestoreVerifyView
+              key={activeVault.id}
               vault={activeVault}
               spotCheckSampleLimit={settings.spotCheckSampleLimit}
               onRebuildIndex={() => void handleStartScan(true)}
@@ -1341,7 +1571,7 @@ function SidebarItem({
     <button
       type="button"
       onClick={onClick}
-      className={`list-item-interactive flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-[13px] font-medium ${
+      className={`list-item-interactive flex h-8 w-full items-center justify-between rounded-xl border px-2.5 text-[13px] font-medium ${
         active
           ? 'sidebar-item-active'
           : 'border-transparent text-slate-700 hover:text-slate-900'
@@ -1353,7 +1583,7 @@ function SidebarItem({
       </span>
       {badge !== undefined && badge > 0 && (
         <span
-          className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium ${
+          className={`inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[11px] font-medium leading-none tabular-nums ${
             active ? 'accent-soft-bg' : 'bg-slate-900/6 text-slate-600'
           }`}
         >

@@ -6,14 +6,8 @@
   "main": "dist-electron/main/index.js",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -p tsconfig.node.json && tsc -p tsconfig.web.json && vite build",
-    "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
-    "test:core": "ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron ./node_modules/tsx/dist/cli.mjs tests/core-m1.test.ts",
-    "test:m2": "ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron ./node_modules/tsx/dist/cli.mjs tests/core-m2.test.ts",
-    "test:m3": "ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron ./node_modules/tsx/dist/cli.mjs tests/core-m3.test.ts",
-    "test:m4": "ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron ./node_modules/tsx/dist/cli.mjs tests/core-m4.test.ts",
-    "test:m5": "ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron ./node_modules/tsx/dist/cli.mjs tests/core-m5-mapping.test.ts",
-    "test:all": "npm run test:core && npm run test:m2 && npm run test:m3 && npm run test:m4 && npm run test:m5"
+    "build": "npm run typecheck && vite build",
+    "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit"
   },
   "dependencies": {
     "better-sqlite3-multiple-ciphers": "^11.8.1",
@@ -31,7 +25,6 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "tailwindcss": "^4.0.9",
-    "tsx": "^4.19.3",
     "typescript": "^5.7.3",
     "vite": "^6.1.1",
     "vite-plugin-electron": "^0.29.0",

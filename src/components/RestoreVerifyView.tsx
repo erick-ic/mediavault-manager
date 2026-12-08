@@ -469,14 +469,32 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                 onChange={(e) => setSelectedSnapshotId(e.target.value)}
                 className="glass-input w-full px-3 py-2 text-[12px]"
               >
-                {snapshots.map((s) => (
+                {snapshots.map((s, idx) => (
                   <option key={s.snapshotId} value={s.snapshotId}>
-                    批次 #{s.batchNumber} · {s.totalFiles} 个密文文件 ({formatBytes(s.totalBytes)}) · 确认于{' '}
+                    批次 #{s.batchNumber}
+                    {idx === 0 ? '（最新基准）' : ''} · {s.totalFiles} 个密文文件 ({formatBytes(s.totalBytes)}) · 确认于{' '}
                     {formatDateTime(s.confirmedAt)}
                     {s.userNote ? ` · ${s.userNote}` : ''}
                   </option>
                 ))}
               </select>
+              {verifyTarget === 'local' &&
+                snapshots.length > 1 &&
+                selectedSnapshotId &&
+                selectedSnapshotId !== snapshots[0].snapshotId && (
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-amber-800">
+                    <span>
+                      当前对照的是历史旧快照，本地目录若在之后有过正常删改，核对结果会显示为缺失或哈希差异。
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSnapshotId(snapshots[0].snapshotId)}
+                      className="shrink-0 font-medium text-amber-900 underline underline-offset-2 hover:opacity-80"
+                    >
+                      切回最新批次 #{snapshots[0].batchNumber}
+                    </button>
+                  </div>
+                )}
             </div>
 
             {verifyTarget === 'external' && (
@@ -680,7 +698,10 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                                     : '额外'}
                             </span>
                           </td>
-                          <td className="max-w-xs truncate px-3 py-2 font-mono text-[11px] text-slate-800">
+                          <td
+                            title={row.cipherRelPath}
+                            className="max-w-xs truncate px-3 py-2 font-mono text-[11px] text-slate-800"
+                          >
                             {row.cipherRelPath}
                             {row.isCriticalMeta && (
                               <span
@@ -732,6 +753,55 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                 </div>
               );
             })()}
+
+            {report.overallStatus !== 'ok' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-900/6 bg-slate-50/80 px-3.5 py-2.5 text-[11px] text-slate-600">
+                <span>
+                  {verifyTarget === 'local' &&
+                  snapshots[0] &&
+                  report.batchNumber !== snapshots[0].batchNumber
+                    ? `提示：本次对照的是历史批次 #${report.batchNumber}（最新为 #${snapshots[0].batchNumber}），差异可能来自后续正常删改。`
+                    : '提示：若为本地正常增删改，请到「网盘上传批次」同步更新基准；若为误删或损坏，可从网盘下载对应 .c9r 后使用「本机快速恢复」归位。'}
+                </span>
+                {report.missingCount + report.corruptedCount > 0 && (
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const paths = report.issues
+                          .filter((i) => i.status === 'missing' || i.status === 'corrupted')
+                          .map((i) => i.cipherRelPath)
+                          .join('\n');
+                        if (!paths) return;
+                        await navigator.clipboard.writeText(paths);
+                        setCopiedIssuePath('__ALL__');
+                        setTimeout(() => setCopiedIssuePath(null), 1600);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      {copiedIssuePath === '__ALL__' ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" />
+                          已复制全部异常路径
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          复制全部异常路径
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('quick_restore')}
+                      className="accent-link inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium"
+                    >
+                      前往本机快速恢复 →
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </section>

@@ -366,6 +366,7 @@ export interface MediaVaultAPI {
   addVault: (input: CreateVaultInput) => Promise<VaultWithStatus>;
   updateVault: (input: UpdateVaultInput) => Promise<VaultWithStatus>;
   removeVault: (vaultId: string) => Promise<void>;
+  reorderVaults: (orderedIds: string[]) => Promise<void>;
   refreshVaultStatus: (vaultId: string) => Promise<VaultWithStatus>;
 
   // Directory picker & Finder integration
@@ -393,7 +394,11 @@ export interface MediaVaultAPI {
   deleteTag: (tagId: string) => Promise<void>;
   setMediaTags: (mediaId: string, tagIds: string[]) => Promise<TagRecord[]>;
   getDuplicateGroups: (vaultId: string) => Promise<DuplicateGroup[]>;
-  deleteMediaFiles: (vaultId: string, mediaIds: string[]) => Promise<DeleteMediaResult>;
+  deleteMediaFiles: (
+    vaultId: string,
+    mediaIds: string[],
+    mode?: 'trash' | 'unlink'
+  ) => Promise<DeleteMediaResult>;
   dismissMissingMedia: (vaultId: string, mediaIds: string[]) => Promise<number>;
 
   // M3: Cipher Change Batches & Index Linkage

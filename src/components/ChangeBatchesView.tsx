@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpRight,
   CheckCircle2,
   Clock,
   Download,
   FileKey2,
+  FileWarning,
+  Film,
   FolderSearch,
   GitCompareArrows,
   Image as ImageIcon,
@@ -17,15 +20,19 @@ import type {
   ChangeBatchDetail,
   ChangeBatchSummary,
   CipherDiffType,
+  MediaItem,
   VaultWithStatus
 } from '@shared/types';
-import { formatBytes, formatDateTime } from '../utils/format';
+import { formatBytes, formatDateTime, formatDuration } from '../utils/format';
 import { ConfirmDialog } from './ConfirmDialog';
+import { MediaPreviewModal } from './MediaPreviewModal';
 
 interface ChangeBatchesViewProps {
   vault: VaultWithStatus;
   onBatchesChanged: () => Promise<void>;
   onRefreshVault: () => Promise<VaultWithStatus | null>;
+  onRevealMedia: (item: MediaItem) => void;
+  onOpenMediaItem: (mediaId: string, lifecycleState: MediaItem['lifecycleState']) => void;
 }
 
 const STATUS_BADGE: Record<
@@ -55,9 +62,13 @@ const DIFF_BADGE: Record<CipherDiffType, { label: string; className: string }> =
 export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
   vault,
   onBatchesChanged,
-  onRefreshVault
+  onRefreshVault,
+  onRevealMedia,
+  onOpenMediaItem
 }) => {
   const [batches, setBatches] = useState<ChangeBatchSummary[]>([]);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [brokenThumbIds, setBrokenThumbIds] = useState<Set<string>>(new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ChangeBatchDetail | null>(null);
   const [loadingList, setLoadingList] = useState(false);
@@ -76,6 +87,19 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
   const [diffFilter, setDiffFilter] = useState<'all' | CipherDiffType>('all');
 
   const isLocked = vault.lockState !== 'unlocked';
+  const linkedMedia = detail && !detail.linkedMediaHiddenBecauseLocked ? detail.linkedMedia : [];
+  const previewIndex = useMemo(
+    () => (previewId ? linkedMedia.findIndex((item) => item.id === previewId) : -1),
+    [linkedMedia, previewId]
+  );
+  const previewItem = previewIndex >= 0 ? linkedMedia[previewIndex] : null;
+
+  useEffect(() => {
+    if (isLocked) {
+      setPreviewId(null);
+    }
+    setBrokenThumbIds(new Set());
+  }, [isLocked, vault.id, selectedId]);
 
   const handleCheckLockedState = async () => {
     setCheckingLock(true);
@@ -174,11 +198,19 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
       await window.mediaVault.confirmChangeBatchUploaded(detail.batch.id, noteInput);
       setBanner({
         type: 'success',
-        text: `批次 #${detail.batch.batchNumber} 已确认上传百度网盘，关联的 ${detail.batch.plainCount} 项本地媒体已自动联动标记为「已备份」。`
+        text:
+          detail.batch.plainCount > 0
+            ? `批次 #${detail.batch.batchNumber} 已确认上传百度网盘，关联的 ${detail.batch.plainCount} 项本地媒体已自动联动标记为「已备份」。`
+            : `批次 #${detail.batch.batchNumber} 已确认上传百度网盘，已更新为最新云端基准快照。`
       });
       await loadBatches();
       await loadDetail(detail.batch.id);
       await onBatchesChanged();
+    } catch (err) {
+      setBanner({
+        type: 'warn',
+        text: err instanceof Error ? err.message : '确认上传失败，请重试'
+      });
     } finally {
       setActing(false);
     }
@@ -196,6 +228,11 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
       await loadBatches();
       await loadDetail(detail.batch.id);
       await onBatchesChanged();
+    } catch (err) {
+      setBanner({
+        type: 'warn',
+        text: err instanceof Error ? err.message : '作废批次失败，请重试'
+      });
     } finally {
       setActing(false);
     }
@@ -619,37 +656,114 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                    {detail.linkedMedia.map((item) => (
-                      <div
-                        key={item.id}
-                        className="glass-card-interactive flex items-center gap-3 rounded-xl border border-white/80 p-2.5"
-                      >
-                        <div className="h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-slate-100">
-                          {item.hasThumbnail ? (
-                            <img
-                              src={`mv-thumb://${item.id}`}
-                              alt={item.fileName}
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <div className="flex h-full w-full items-center justify-center text-slate-300">
-                              <ImageIcon className="h-5 w-5" />
+                    {detail.linkedMedia.map((item) => {
+                      const isMissingItem = item.lifecycleState === 'missing';
+                      const isDeletedItem = item.lifecycleState === 'deleted';
+                      const showThumb = item.hasThumbnail && !brokenThumbIds.has(item.id);
+                      return (
+                        <div
+                          key={item.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => setPreviewId(item.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setPreviewId(item.id);
+                            }
+                          }}
+                          title={
+                            isDeletedItem
+                              ? '历史记录（本地文件已删除），点击查看说明'
+                              : isMissingItem
+                                ? '本地原文件缺失，点击查看预览与恢复说明'
+                                : '点击预览原图/视频'
+                          }
+                          className={`glass-card-interactive group flex cursor-pointer items-center gap-3 rounded-xl border border-white/80 p-2.5 text-left ${
+                            isDeletedItem ? 'opacity-75' : ''
+                          }`}
+                        >
+                          <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-slate-100">
+                            {showThumb ? (
+                              <img
+                                src={`mv-thumb://${item.id}`}
+                                alt=""
+                                onError={() => {
+                                  setBrokenThumbIds((prev) => {
+                                    if (prev.has(item.id)) return prev;
+                                    const next = new Set(prev);
+                                    next.add(item.id);
+                                    return next;
+                                  });
+                                }}
+                                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                              />
+                            ) : (
+                              <div
+                                className={`flex h-full w-full items-center justify-center ${
+                                  isMissingItem || isDeletedItem
+                                    ? 'bg-amber-500/8 text-amber-500/80'
+                                    : 'text-slate-300'
+                                }`}
+                              >
+                                {isMissingItem || isDeletedItem ? (
+                                  <FileWarning className="h-5 w-5" />
+                                ) : item.mediaType === 'video' ? (
+                                  <Film className="h-5 w-5" />
+                                ) : (
+                                  <ImageIcon className="h-5 w-5" />
+                                )}
+                              </div>
+                            )}
+                            {item.mediaType === 'video' && !isMissingItem && !isDeletedItem && (
+                              <span className="absolute bottom-0.5 right-0.5 rounded bg-black/70 px-1 py-0.25 font-mono text-[8.5px] leading-tight text-white">
+                                {formatDuration(item.durationSec)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-xs font-medium text-slate-900">
+                                {item.fileName}
+                              </span>
+                              {isMissingItem && (
+                                <span className="shrink-0 rounded-full bg-rose-500/12 px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-rose-600">
+                                  本地缺失
+                                </span>
+                              )}
+                              {isDeletedItem && (
+                                <span className="shrink-0 rounded-full bg-slate-500/12 px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-slate-500">
+                                  已删除
+                                </span>
+                              )}
                             </div>
+                            <div className="truncate font-mono text-[10px] text-slate-400">
+                              {item.relativePath}
+                            </div>
+                            <div className="mt-0.5 text-[10px] text-slate-500">
+                              {formatBytes(item.fileSize)}
+                            </div>
+                          </div>
+                          {!isDeletedItem && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenMediaItem(item.id, item.lifecycleState);
+                              }}
+                              title={
+                                isMissingItem
+                                  ? '在「缺失文件」中定位查看恢复清单'
+                                  : '在媒体库中定位查看详情'
+                              }
+                              className="shrink-0 rounded-lg p-1.5 text-slate-400 opacity-0 transition-all hover:bg-slate-900/6 hover:text-slate-700 group-hover:opacity-100"
+                            >
+                              <ArrowUpRight className="h-3.5 w-3.5" />
+                            </button>
                           )}
                         </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-xs font-medium text-slate-900">
-                            {item.fileName}
-                          </div>
-                          <div className="truncate font-mono text-[10px] text-slate-400">
-                            {item.relativePath}
-                          </div>
-                          <div className="mt-0.5 text-[10px] text-slate-500">
-                            {formatBytes(item.fileSize)}
-                          </div>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -685,7 +799,9 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
           detail
             ? [
                 `本次密文变更：新增 ${detail.batch.cipherAddedCount} / 修改 ${detail.batch.cipherModifiedCount} / 删除 ${detail.batch.cipherDeletedCount}（约 ${formatBytes(detail.batch.cipherUploadBytes)}）`,
-                `关联的 ${detail.batch.plainCount} 项明文媒体将自动标记为「已上传百度网盘」`
+                detail.batch.plainCount > 0
+                  ? `关联的 ${detail.batch.plainCount} 项明文媒体将自动标记为「已上传百度网盘」`
+                  : '本批次无新增关联明文媒体（仅密文目录/元数据变动），确认后将更新云端基准快照'
               ]
             : undefined
         }
@@ -698,6 +814,24 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
           await handleConfirmUploaded();
         }}
       />
+
+      {previewItem && !isLocked && (
+        <MediaPreviewModal
+          item={previewItem}
+          hasPrev={previewIndex > 0}
+          hasNext={previewIndex >= 0 && previewIndex < linkedMedia.length - 1}
+          onPrev={() => {
+            if (previewIndex > 0) setPreviewId(linkedMedia[previewIndex - 1].id);
+          }}
+          onNext={() => {
+            if (previewIndex >= 0 && previewIndex < linkedMedia.length - 1) {
+              setPreviewId(linkedMedia[previewIndex + 1].id);
+            }
+          }}
+          onClose={() => setPreviewId(null)}
+          onReveal={onRevealMedia}
+        />
+      )}
     </div>
   );
 };

@@ -247,8 +247,19 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('vault:remove', (_evt, vaultId: string): void => {
     scanner.pause(vaultId);
+    const mediaIds = db.listMediaIdsByVault(vaultId);
     db.removeVault(vaultId);
+    const deletedThumbs = thumbStore.deleteMany(mediaIds);
+    thumbStore.clearMemoryCache();
+    db.vacuum();
     lastLockStates.delete(vaultId);
+    safeLog.info('Vault', 'Removed vault and cleaned up encrypted artifacts', {
+      deletedThumbs
+    });
+  });
+
+  ipcMain.handle('vault:reorder', (_evt, orderedIds: string[]): void => {
+    db.reorderVaults(orderedIds);
   });
 
   ipcMain.handle('vault:refresh-status', (_evt, vaultId: string): VaultWithStatus => {
@@ -367,11 +378,14 @@ function registerIpcHandlers(): void {
     return db.getDuplicateGroups(vaultId);
   });
 
-  ipcMain.handle('media:delete-files', (_evt, vaultId: string, mediaIds: string[]) => {
-    return safeDeleteMediaFiles(db, thumbStore, vaultId, mediaIds, (fullPath) =>
-      shell.trashItem(fullPath)
-    );
-  });
+  ipcMain.handle(
+    'media:delete-files',
+    (_evt, vaultId: string, mediaIds: string[], mode: 'trash' | 'unlink' = 'trash') => {
+      return safeDeleteMediaFiles(db, thumbStore, vaultId, mediaIds, (fullPath) =>
+        mode === 'unlink' ? fs.promises.unlink(fullPath) : shell.trashItem(fullPath)
+      );
+    }
+  );
 
   ipcMain.handle('media:dismiss-missing', (_evt, vaultId: string, mediaIds: string[]) => {
     const count = db.dismissMissingMedia(vaultId, mediaIds);
@@ -522,6 +536,8 @@ function registerIpcHandlers(): void {
     try {
       importPortableEncryptedBackup(srcFile, passphrase, dbFilePath, currentDbKeyHex);
       db = new VaultDatabase(dbFilePath, currentDbKeyHex);
+      thumbStore.clearMemoryCache();
+      thumbStore.pruneOrphans(db.getAllMediaIdSet());
       scanner = new PlainMediaScanner(db, thumbStore, {
         concurrency: 3,
         batchSize: 25,
@@ -627,6 +643,7 @@ app.whenReady().then(() => {
   const initialSettings = db.getSettings();
   nativeTheme.themeSource = initialSettings.themeMode;
   thumbStore = new EncryptedThumbnailStore(path.join(appDataDir, 'thumbs'), keys.thumbnailKey);
+  thumbStore.pruneOrphans(db.getAllMediaIdSet());
   scanner = new PlainMediaScanner(db, thumbStore, {
     concurrency: initialSettings.scanConcurrency,
     batchSize: 25,

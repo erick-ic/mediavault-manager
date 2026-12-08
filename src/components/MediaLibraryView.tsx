@@ -51,6 +51,8 @@ interface MediaLibraryViewProps {
   activeTag: TagRecord | null;
   allTags: TagRecord[];
   items: MediaItem[];
+  focusMediaId?: string | null;
+  onConsumeFocusMedia?: () => void;
   total: number;
   loading: boolean;
   search: string;
@@ -90,6 +92,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   activeTag,
   allTags,
   items,
+  focusMediaId,
+  onConsumeFocusMedia,
   total,
   loading,
   search,
@@ -139,6 +143,44 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     setCurrentFolder('');
     setFormatFilter('all');
   }, [vault.id]);
+
+  // Immediately dismiss preview modal when vault locks so it never reappears on unlock
+  useEffect(() => {
+    if (vault.lockState !== 'unlocked') {
+      setPreviewId(null);
+    }
+  }, [vault.lockState]);
+
+  // Focus & scroll to a specific media item when navigated from Dashboard recent strip
+  useEffect(() => {
+    if (!focusMediaId || loading) return;
+    const target = items.find((i) => i.id === focusMediaId);
+    if (!target) return;
+
+    setFormatFilter('all');
+    if (browseMode === 'folder') {
+      const lastSlash = target.relativePath.lastIndexOf('/');
+      setCurrentFolder(lastSlash >= 0 ? target.relativePath.slice(0, lastSlash) : '');
+    }
+    setSelectedId(target.id);
+
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-media-id="${CSS.escape(target.id)}"]`
+        );
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        onConsumeFocusMedia?.();
+      });
+    });
+
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [focusMediaId, items, loading, browseMode, onConsumeFocusMedia]);
 
   // Distinct available formats in the current category/search result (for independent format filter)
   const availableFormats = useMemo(() => {
@@ -729,6 +771,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 return (
                   <div
                     key={item.id}
+                    data-media-id={item.id}
                     onClick={() => setSelectedId(item.id)}
                     onDoubleClick={() => setPreviewId(item.id)}
                     className={`glass-card-interactive group relative cursor-pointer overflow-hidden rounded-xl border ${
