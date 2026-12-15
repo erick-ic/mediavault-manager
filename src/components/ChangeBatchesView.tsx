@@ -8,6 +8,7 @@ import {
   Copy,
   Download,
   FileKey2,
+  FileText,
   FileWarning,
   Film,
   FolderSearch,
@@ -936,6 +937,8 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                                   <FileWarning className="h-5 w-5" />
                                 ) : item.mediaType === 'video' ? (
                                   <Film className="h-5 w-5" />
+                                ) : item.mediaType === 'file' ? (
+                                  <FileText className="h-5 w-5 text-slate-500" />
                                 ) : (
                                   <ImageIcon className="h-5 w-5" />
                                 )}

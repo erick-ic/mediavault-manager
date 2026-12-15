@@ -11,7 +11,9 @@ import {
   Copy,
   Download,
   Eye,
+  FileArchive,
   FileKey2,
+  FileText,
   Film,
   Folder,
   FolderSearch,
@@ -90,12 +92,19 @@ const CATEGORY_LABELS: Record<MediaFilterCategory, string> = {
   all: '全部媒体',
   photos: '图片',
   videos: '视频',
+  files: '文档/压缩包',
   favorites: '收藏',
   recent: '最近新增',
   unbacked_up: '待备份',
   cloud_archived: '已归档',
   missing: '缺失文件'
 };
+
+const ARCHIVE_EXTS = new Set(['.zip', '.7z', '.rar', '.tar', '.gz', '.tgz', '.bz2', '.xz']);
+
+function isArchiveFile(ext: string): boolean {
+  return ARCHIVE_EXTS.has(ext.toLowerCase());
+}
 
 export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   vault,
@@ -149,7 +158,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [checkedMediaIds, setCheckedMediaIds] = useState<Set<string>>(new Set());
   const [showBatchDownloadModal, setShowBatchDownloadModal] = useState(false);
-  const [browseMode, setBrowseMode] = useState<'folder' | 'flat'>('folder');
+  const [browseMode, setBrowseMode] = useState<'folder' | 'flat' | 'list'>('folder');
   const [currentFolder, setCurrentFolder] = useState<string>('');
   const [formatFilter, setFormatFilter] = useState<string>('all');
   const [pendingDismissIds, setPendingDismissIds] = useState<string[] | null>(null);
@@ -243,7 +252,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       ? afterFormat.filter((it) => it.relativePath.startsWith(prefix))
       : afterFormat;
 
-    if (browseMode === 'flat') {
+    if (browseMode === 'flat' || browseMode === 'list') {
       return {
         subfolders: [],
         visibleFiles: inScope,
@@ -496,7 +505,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               <option value="format">按格式</option>
             </select>
 
-            {/* Folder vs Flat View Mode Switcher */}
+            {/* Folder vs Flat vs List View Mode Switcher */}
             <div className="inline-flex h-8 items-center rounded-[0.65rem] border border-slate-900/10 bg-white/60 p-0.5">
               <button
                 type="button"
@@ -523,6 +532,19 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               >
                 <LayoutGrid className="h-3.5 w-3.5" />
                 平铺
+              </button>
+              <button
+                type="button"
+                onClick={() => setBrowseMode('list')}
+                title={currentFolder ? '以列表显示当前目录及子目录全部媒体' : '以列表显示全部媒体'}
+                className={`inline-flex h-full items-center gap-1 rounded-[0.5rem] border px-2.5 text-[13px] font-medium transition-colors ${
+                  browseMode === 'list'
+                    ? 'accent-pill-active'
+                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <List className="h-3.5 w-3.5" />
+                列表
               </button>
             </div>
 
@@ -827,6 +849,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             <span className="text-[11px] text-slate-400">
               {browseMode === 'flat' ? (
                 <>已平铺当前目录 · 共 {visibleFiles.length} 个媒体文件</>
+              ) : browseMode === 'list' ? (
+                <>列表视图 · 共 {visibleFiles.length} 个媒体文件</>
               ) : (
                 <>
                   {subfolders.length > 0 ? `${subfolders.length} 个文件夹 · ` : ''}
@@ -916,6 +940,234 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 </div>
               )}
             </div>
+          ) : browseMode === 'list' ? (
+            <div className="overflow-hidden rounded-2xl border border-slate-900/8 bg-white/65 shadow-xs backdrop-blur-sm">
+              {/* List Header */}
+              <div className="flex items-center gap-3 border-b border-slate-900/6 bg-slate-900/[0.025] px-3.5 py-2 text-[11px] font-medium text-slate-500">
+                {(isRecoverySelectionView || multiSelectMode) && (
+                  <div className="flex w-5 shrink-0 items-center justify-center">
+                    <input
+                      type="checkbox"
+                      checked={
+                        visibleFiles.length > 0 &&
+                        (isRecoverySelectionView
+                          ? checkedMissingIds.size === visibleFiles.length
+                          : checkedMediaIds.size === visibleFiles.length)
+                      }
+                      onChange={() => {
+                        if (isRecoverySelectionView) {
+                          if (checkedMissingIds.size === visibleFiles.length) {
+                            setCheckedMissingIds(new Set());
+                          } else {
+                            setCheckedMissingIds(new Set(visibleFiles.map((i) => i.id)));
+                          }
+                        } else {
+                          if (checkedMediaIds.size === visibleFiles.length) {
+                            setCheckedMediaIds(new Set());
+                          } else {
+                            setCheckedMediaIds(new Set(visibleFiles.map((i) => i.id)));
+                          }
+                        }
+                      }}
+                      className="h-3.5 w-3.5 cursor-pointer rounded"
+                      title="全选/取消全选"
+                    />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">名称 / 路径</div>
+                <div className="hidden w-24 shrink-0 sm:block">备份状态</div>
+                <div className="hidden w-28 shrink-0 md:block">格式 / 规格</div>
+                <div className="w-20 shrink-0 text-right">大小</div>
+                <div className="hidden w-32 shrink-0 text-right lg:block">修改时间</div>
+              </div>
+
+              {/* List Rows */}
+              <div className="divide-y divide-slate-900/6">
+                {visibleFiles.map((item) => {
+                  const isSelected = item.id === selectedId;
+                  const lastSlash = item.relativePath.lastIndexOf('/');
+                  const dirLabel = lastSlash >= 0 ? item.relativePath.slice(0, lastSlash) : '根目录';
+                  const dot =
+                    item.lifecycleState === 'missing'
+                      ? { color: dotColors.missing, label: '已缺失', title: '本地已缺失/删除' }
+                      : item.backupState === 'unbacked_up'
+                        ? { color: dotColors.unbackedUp, label: '待备份', title: '待备份（尚未纳入密文批次）' }
+                        : item.backupState === 'in_batch'
+                          ? { color: dotColors.inBatch, label: '待上传', title: '待上传百度网盘' }
+                          : { color: dotColors.backedUp, label: '已备份', title: '已上传百度网盘' };
+
+                  return (
+                    <div
+                      key={item.id}
+                      data-media-id={item.id}
+                      onClick={() => setSelectedId(item.id)}
+                      onDoubleClick={() => setPreviewId(item.id)}
+                      className={`group flex cursor-pointer items-center gap-3 px-3.5 py-2 transition-colors ${
+                        isSelected
+                          ? 'bg-slate-900/[0.06]'
+                          : 'hover:bg-slate-900/[0.03]'
+                      }`}
+                    >
+                      {(isRecoverySelectionView || multiSelectMode) && (
+                        <div
+                          className="flex w-5 shrink-0 items-center justify-center"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={
+                              isRecoverySelectionView
+                                ? checkedMissingIds.has(item.id)
+                                : checkedMediaIds.has(item.id)
+                            }
+                            onChange={() =>
+                              isRecoverySelectionView
+                                ? toggleMissingCheck(item.id)
+                                : toggleMediaCheck(item.id)
+                            }
+                            className="h-3.5 w-3.5 cursor-pointer rounded"
+                          />
+                        </div>
+                      )}
+
+                      {/* Thumbnail + Name + Path + Badges */}
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-slate-100 ring-1 ring-slate-900/6">
+                          {item.hasThumbnail ? (
+                            <img
+                              src={`mv-thumb://${item.id}`}
+                              alt={item.fileName}
+                              loading="lazy"
+                              className={`h-full w-full object-cover ${
+                                item.storageTier === 'cloud_archived' ? 'opacity-80' : ''
+                              }`}
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-slate-400">
+                              {item.mediaType === 'video' ? (
+                                <Film className="h-4 w-4" />
+                              ) : item.mediaType === 'file' ? (
+                                isArchiveFile(item.mimeExt) ? (
+                                  <FileArchive className="h-4 w-4 text-slate-600" />
+                                ) : (
+                                  <FileText className="h-4 w-4 text-slate-600" />
+                                )
+                              ) : (
+                                <ImageIcon className="h-4 w-4" />
+                              )}
+                            </div>
+                          )}
+                          {item.mediaType === 'video' && (
+                            <span className="absolute bottom-0.5 right-0.5 rounded bg-black/70 p-0.5 text-white">
+                              <Film className="h-2.5 w-2.5" />
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="truncate text-[12.5px] font-medium text-slate-900"
+                              title={item.fileName}
+                            >
+                              {item.fileName}
+                            </span>
+                            {item.isFavorite && (
+                              <Star className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400" />
+                            )}
+                            {item.storageTier === 'cloud_archived' ? (
+                              <span
+                                title="已归档至云端（本地空间已释放，保留在确定保存清单中）"
+                                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-slate-900/8 px-1.5 py-0.5 text-[10px] font-medium text-slate-700"
+                              >
+                                <Cloud className="h-2.5 w-2.5" />
+                                已归档
+                              </span>
+                            ) : offloadQueueActions[item.id] === 'delete' ? (
+                              <span
+                                title="已加入待执行队列（彻底删除）"
+                                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-red-500/12 px-1.5 py-0.5 text-[10px] font-medium text-red-700"
+                              >
+                                <Trash2 className="h-2.5 w-2.5" />
+                                待删除
+                              </span>
+                            ) : offloadQueueActions[item.id] === 'offload' ? (
+                              <span
+                                title="已加入待执行队列（云端归档）"
+                                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-slate-900/8 px-1.5 py-0.5 text-[10px] font-medium text-slate-700"
+                              >
+                                <Layers className="h-2.5 w-2.5" />
+                                待归档
+                              </span>
+                            ) : null}
+                            {item.tags.length > 0 && (
+                              <div className="hidden items-center gap-1 sm:inline-flex">
+                                {item.tags.slice(0, 3).map((t) => (
+                                  <span
+                                    key={t.id}
+                                    title={t.name}
+                                    className="h-2 w-2 rounded-full ring-1 ring-white"
+                                    style={{ backgroundColor: t.color }}
+                                  />
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          <div
+                            className="mt-0.5 truncate text-[11px] text-slate-400"
+                            title={item.relativePath}
+                          >
+                            {dirLabel}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Backup Status */}
+                      <div
+                        className="hidden w-24 shrink-0 items-center gap-1.5 text-[11.5px] text-slate-600 sm:flex"
+                        title={dot.title}
+                      >
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor: dot.color,
+                            border: '1px solid rgba(255, 255, 255, 0.9)',
+                            boxShadow: '0 1px 2px rgba(0, 0, 0, 0.2)'
+                          }}
+                        />
+                        <span className="truncate">{dot.label}</span>
+                      </div>
+
+                      {/* Format & Specs */}
+                      <div className="hidden w-28 shrink-0 text-[11px] text-slate-500 md:block">
+                        <span className="rounded bg-slate-900/6 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700">
+                          {item.mimeExt.replace('.', '').toUpperCase()}
+                        </span>
+                        {item.mediaType === 'video' && item.durationSec ? (
+                          <span className="ml-1.5 font-mono tabular-nums text-slate-400">
+                            {formatDuration(item.durationSec)}
+                          </span>
+                        ) : item.width && item.height ? (
+                          <span className="ml-1.5 font-mono tabular-nums text-slate-400">
+                            {item.width}×{item.height}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {/* File Size */}
+                      <div className="w-20 shrink-0 text-right font-mono text-[11.5px] tabular-nums text-slate-700">
+                        {formatBytes(item.fileSize)}
+                      </div>
+
+                      {/* Modified Time */}
+                      <div className="hidden w-32 shrink-0 text-right font-mono text-[11px] tabular-nums text-slate-400 lg:block">
+                        {formatDateTime(item.modifiedAt)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           ) : (
             <div
               onClick={(e) => {
@@ -1001,9 +1253,22 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                           }`}
                         />
                       ) : (
-                        <div className="flex h-full w-full items-center justify-center text-slate-300">
+                        <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-slate-300">
                           {item.mediaType === 'video' ? (
                             <Film className="h-8 w-8" />
+                          ) : item.mediaType === 'file' ? (
+                            <>
+                              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-slate-900/[0.06] text-slate-700">
+                                {isArchiveFile(item.mimeExt) ? (
+                                  <FileArchive className="h-5 w-5" />
+                                ) : (
+                                  <FileText className="h-5 w-5" />
+                                )}
+                              </div>
+                              <span className="rounded bg-slate-900/[0.07] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600">
+                                {item.mimeExt.replace('.', '').toUpperCase()}
+                              </span>
+                            </>
                           ) : (
                             <ImageIcon className="h-8 w-8" />
                           )}
@@ -1150,8 +1415,28 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 className="h-full w-full cursor-pointer object-contain"
               />
             ) : (
-              <div className="flex h-full w-full items-center justify-center text-slate-300">
-                <ImageIcon className="h-8 w-8" />
+              <div
+                onClick={() => setPreviewId(selectedItem.id)}
+                className="flex h-full w-full cursor-pointer flex-col items-center justify-center gap-2 text-slate-300"
+              >
+                {selectedItem.mediaType === 'file' ? (
+                  <>
+                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-900/[0.06] text-slate-700">
+                      {isArchiveFile(selectedItem.mimeExt) ? (
+                        <FileArchive className="h-6 w-6" />
+                      ) : (
+                        <FileText className="h-6 w-6" />
+                      )}
+                    </div>
+                    <span className="rounded-md bg-slate-900/[0.07] px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600">
+                      {selectedItem.mimeExt.replace('.', '').toUpperCase()}
+                    </span>
+                  </>
+                ) : selectedItem.mediaType === 'video' ? (
+                  <Film className="h-8 w-8" />
+                ) : (
+                  <ImageIcon className="h-8 w-8" />
+                )}
               </div>
             )}
           </div>
@@ -1405,7 +1690,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             <div className="flex justify-between">
               <dt className="text-slate-400">类型</dt>
               <dd className="text-slate-800">
-                {selectedItem.mediaType === 'photo' ? '图片' : '视频'} ({selectedItem.mimeExt})
+                {selectedItem.mediaType === 'photo'
+                  ? '图片'
+                  : selectedItem.mediaType === 'video'
+                    ? '视频'
+                    : isArchiveFile(selectedItem.mimeExt)
+                      ? '压缩包'
+                      : '文档'}{' '}
+                ({selectedItem.mimeExt})
               </dd>
             </div>
             <div className="flex justify-between">

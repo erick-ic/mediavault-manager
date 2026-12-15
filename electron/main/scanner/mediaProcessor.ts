@@ -36,6 +36,30 @@ const VIDEO_EXTS = new Set([
   '.mts'
 ]);
 
+const FILE_EXTS = new Set([
+  // Documents & text
+  '.txt',
+  '.md',
+  '.rtf',
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.csv',
+  '.ppt',
+  '.pptx',
+  // Archives & packages
+  '.zip',
+  '.7z',
+  '.rar',
+  '.tar',
+  '.gz',
+  '.tgz',
+  '.bz2',
+  '.xz'
+]);
+
 const IGNORED_NAMES = new Set([
   '.DS_Store',
   '.Spotlight-V100',
@@ -60,6 +84,9 @@ export function classifyMediaExt(fileName: string): { mediaType: MediaType; ext:
   }
   if (VIDEO_EXTS.has(ext)) {
     return { mediaType: 'video', ext };
+  }
+  if (FILE_EXTS.has(ext)) {
+    return { mediaType: 'file', ext };
   }
   return null;
 }
@@ -89,7 +116,10 @@ export async function extractMediaMetadata(
   if (mediaType === 'photo') {
     return extractPhotoMetadata(fullPath);
   }
-  return extractVideoMetadata(fullPath);
+  if (mediaType === 'video') {
+    return extractVideoMetadata(fullPath);
+  }
+  return { width: null, height: null, durationSec: null, thumbnailJpeg: null };
 }
 
 async function extractPhotoMetadata(fullPath: string): Promise<MediaMetadataResult> {

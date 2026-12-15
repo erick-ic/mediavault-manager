@@ -11,6 +11,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FileText,
   Film,
   FolderOpen,
   GitCompareArrows,
@@ -764,6 +765,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <div className="flex h-full w-full items-center justify-center text-slate-300">
                       {item.mediaType === 'video' ? (
                         <Film className="h-6 w-6" />
+                      ) : item.mediaType === 'file' ? (
+                        <FileText className="h-6 w-6 text-slate-500" />
                       ) : (
                         <ImageIcon className="h-6 w-6" />
                       )}

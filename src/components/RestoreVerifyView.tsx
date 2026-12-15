@@ -31,6 +31,7 @@ import type {
   ConfirmedSnapshotInfo,
   SkeletonExportResult,
   SkeletonRestoreResult,
+  SpotCheckProgress,
   SpotCheckResult,
   VaultTopologyReport,
   VaultWithStatus,
@@ -237,6 +238,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   const [cloudAuditDisplayPct, setCloudAuditDisplayPct] = useState(0);
   const [cloudAuditResult, setCloudAuditResult] = useState<CloudAuditVerifyResult | null>(null);
   const [spotChecking, setSpotChecking] = useState(false);
+  const [spotCheckProgress, setSpotCheckProgress] = useState<SpotCheckProgress | null>(null);
   const [reportsByTarget, setReportsByTarget] = useState<{
     local: VerificationReport | null;
     external: VerificationReport | null;
@@ -259,8 +261,9 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   } | null>(null);
 
   const isLocked = vault.lockState !== 'unlocked';
-  const [activeTab, setActiveTab] = useState<VerifyTabKey>(initialTab ?? 'cloud_audit');
+  const [activeTab, setActiveTab] = useState<VerifyTabKey>(initialTab ?? 'cipher_verify');
   const [showModeScenarios, setShowModeScenarios] = useState(true);
+  const [showAllCriticalMeta, setShowAllCriticalMeta] = useState<boolean | null>(null);
 
   useEffect(() => {
     if (initialTab) {
@@ -391,9 +394,15 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
         }
       }
     });
+    const unsubSpot = window.mediaVault.onSpotCheckProgress((progress) => {
+      if (progress.vaultId === vault.id) {
+        setSpotCheckProgress(progress);
+      }
+    });
     return () => {
       unsubVerify();
       unsubAudit();
+      unsubSpot();
     };
   }, [vault.id]);
 
@@ -502,6 +511,13 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   const handleSpotCheck = async () => {
     if (isLocked) return;
     setSpotChecking(true);
+    setSpotCheckProgress({
+      vaultId: vault.id,
+      phase: 'discovering',
+      processedFiles: 0,
+      totalFiles: 0,
+      currentFileName: null
+    });
     setNotice(null);
     try {
       const res = await window.mediaVault.spotCheckRestoredMedia(
@@ -514,6 +530,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
       setNotice({ type: 'error', text: err instanceof Error ? err.message : '媒体抽查失败' });
     } finally {
       setSpotChecking(false);
+      setSpotCheckProgress(null);
     }
   };
 
@@ -569,24 +586,12 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
         <div>
           <h1 className="text-[20px] font-semibold tracking-tight text-slate-900">恢复与完整性校验中心</h1>
           <p className="mt-0.5 text-[12px] text-slate-500">
-            按使用频次清晰分区：支持网盘云端抽检、密文与骨架核对、媒体真哈希抽查、误删快速恢复与换机迁移。
+            按锁定态、解锁态与通用操作清晰分区：支持密文与骨架核对、本机快速恢复、媒体真哈希抽查、网盘云端抽检与换机迁移。
           </p>
         </div>
 
-        {/* Segmented Tab Switcher ordered by usage frequency */}
+        {/* Segmented Tab Switcher ordered by lock state: Locked -> Unlocked -> Universal */}
         <div className="glass-segmented inline-flex flex-wrap items-center gap-1 rounded-xl p-1">
-          <button
-            type="button"
-            onClick={() => setActiveTab('cloud_audit')}
-            className={`inline-flex h-8 items-center gap-1.5 rounded-[0.65rem] border px-3 text-[12px] font-medium transition-colors duration-150 ${
-              activeTab === 'cloud_audit'
-                ? 'accent-pill-active'
-                : 'border-transparent bg-transparent text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
-            }`}
-          >
-            <Cloud className="h-3.5 w-3.5" />
-            网盘云端抽检
-          </button>
           <button
             type="button"
             onClick={() => setActiveTab('cipher_verify')}
@@ -598,6 +603,18 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
           >
             <ShieldCheck className="h-3.5 w-3.5" />
             密文完整性核对
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('quick_restore')}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-[0.65rem] border px-3 text-[12px] font-medium transition-colors duration-150 ${
+              activeTab === 'quick_restore'
+                ? 'accent-pill-active'
+                : 'border-transparent bg-transparent text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
+            }`}
+          >
+            <FolderInput className="h-3.5 w-3.5" />
+            本机快速恢复
           </button>
           <button
             type="button"
@@ -613,15 +630,15 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('quick_restore')}
+            onClick={() => setActiveTab('cloud_audit')}
             className={`inline-flex h-8 items-center gap-1.5 rounded-[0.65rem] border px-3 text-[12px] font-medium transition-colors duration-150 ${
-              activeTab === 'quick_restore'
+              activeTab === 'cloud_audit'
                 ? 'accent-pill-active'
                 : 'border-transparent bg-transparent text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
             }`}
           >
-            <FolderInput className="h-3.5 w-3.5" />
-            本机快速恢复
+            <Cloud className="h-3.5 w-3.5" />
+            网盘云端抽检
           </button>
           <button
             type="button"
@@ -709,6 +726,115 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                     {cloudAuditLoading ? '抽取中...' : '换一批抽检'}
                   </button>
                 </div>
+
+                {/* Priority 1: All Critical Metadata Checklist (auto-expanded while any critical meta is unverified) */}
+                {cloudAuditPlan.criticalMetaTargets &&
+                  cloudAuditPlan.criticalMetaTargets.length > 0 && (() => {
+                    const hasUnverifiedMeta =
+                      cloudAuditPlan.verifiedCriticalMeta < cloudAuditPlan.totalCriticalMeta;
+                    const expanded =
+                      showAllCriticalMeta !== null ? showAllCriticalMeta : hasUnverifiedMeta;
+                    return (
+                      <div className="mt-3.5 rounded-xl border border-slate-900/10 bg-white/75 p-3">
+                        <button
+                          type="button"
+                          onClick={() => setShowAllCriticalMeta(!expanded)}
+                          className="flex w-full items-center justify-between gap-2 text-left text-[12px]"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-slate-900">
+                              优先核验 · 全部关键元数据（钥匙与目录树）
+                            </span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-medium ${
+                                hasUnverifiedMeta
+                                  ? 'bg-amber-500/15 text-amber-800'
+                                  : 'bg-emerald-500/12 text-emerald-700'
+                              }`}
+                            >
+                              已实测 {cloudAuditPlan.verifiedCriticalMeta} /{' '}
+                              {cloudAuditPlan.totalCriticalMeta}
+                            </span>
+                          </div>
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                            {expanded ? '收起' : '展开全部'}
+                            {expanded ? (
+                              <ChevronUp className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            )}
+                          </span>
+                        </button>
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          只要这 {cloudAuditPlan.totalCriticalMeta} 项关键元数据完整无损，即使云端个别媒体文件缺失，其余所有未缺失文件依然可以 100% 正常解锁恢复。
+                        </p>
+
+                        {expanded && (
+                          <div className="mt-2.5 max-h-56 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200/70 bg-white/85">
+                            {cloudAuditPlan.criticalMetaTargets.map((meta) => (
+                              <div
+                                key={meta.cipherRelPath}
+                                className="flex items-center justify-between gap-2 px-3 py-2 text-[11.5px]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                        meta.lastVerifiedAt
+                                          ? 'bg-emerald-500/12 text-emerald-700'
+                                          : 'bg-amber-500/15 text-amber-800'
+                                      }`}
+                                    >
+                                      {meta.lastVerifiedAt ? '已实测' : '优先抽检'}
+                                    </span>
+                                    <span
+                                      className="truncate font-mono text-slate-800"
+                                      title={meta.cipherRelPath}
+                                    >
+                                      {meta.cipherRelPath}
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <span className="font-mono text-[10.5px] text-slate-400">
+                                    {formatBytes(meta.fileSize)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const key = `meta:${meta.cipherRelPath}`;
+                                      await navigator.clipboard.writeText(meta.cipherRelPath);
+                                      setCopiedIssuePath(key);
+                                      setTimeout(
+                                        () =>
+                                          setCopiedIssuePath((prev) =>
+                                            prev === key ? null : prev
+                                          ),
+                                        1800
+                                      );
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 hover:bg-slate-50"
+                                  >
+                                    {copiedIssuePath === `meta:${meta.cipherRelPath}` ? (
+                                      <>
+                                        <Check className="h-3 w-3 text-emerald-600" />
+                                        已复制
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3 w-3" />
+                                        复制路径
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                 <div className="mt-3.5 overflow-hidden rounded-xl border border-slate-200/80 bg-white/75 divide-y divide-slate-100">
                   {cloudAuditPlan.targets.map((item) => (
@@ -1789,7 +1915,62 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
               </button>
             </div>
 
-            {spotResult && (
+            {spotChecking && spotCheckProgress && (
+              <div className="mt-3 space-y-1.5 rounded-xl border border-slate-200/80 bg-white/70 p-3">
+                <div className="flex items-center justify-between gap-3 text-[11px] text-slate-600">
+                  <span className="min-w-0 truncate">
+                    {spotCheckProgress.phase === 'discovering' || spotCheckProgress.totalFiles === 0 ? (
+                      '正在遍历挂载目录并随机抽取样本...'
+                    ) : (
+                      <>
+                        已抽查 {spotCheckProgress.processedFiles} / {spotCheckProgress.totalFiles} 份
+                        {spotCheckProgress.currentFileName && (
+                          <span
+                            className="ml-1.5 font-mono text-slate-500"
+                            title={spotCheckProgress.currentFileName}
+                          >
+                            · {spotCheckProgress.currentFileName}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </span>
+                  <span className="shrink-0 font-mono font-medium text-slate-800">
+                    {spotCheckProgress.phase === 'checking' && spotCheckProgress.totalFiles > 0
+                      ? `${Math.min(
+                          100,
+                          Math.round(
+                            (spotCheckProgress.processedFiles / spotCheckProgress.totalFiles) * 100
+                          )
+                        )}%`
+                      : '准备中'}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                  <div
+                    className="accent-progress-fill accent-progress-shimmer h-full rounded-full transition-all duration-150"
+                    style={{
+                      width:
+                        spotCheckProgress.phase === 'checking' && spotCheckProgress.totalFiles > 0
+                          ? `${Math.max(
+                              6,
+                              Math.min(
+                                100,
+                                Math.round(
+                                  (spotCheckProgress.processedFiles /
+                                    spotCheckProgress.totalFiles) *
+                                    100
+                                )
+                              )
+                            )}%`
+                          : '15%'
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {spotResult && !spotChecking && (
               <div className="mt-3 space-y-1.5 rounded-xl border border-slate-200/80 bg-white/70 p-3 text-[12px]">
                 <div>
                   共发现 {spotResult.totalFound} 个媒体文件，抽查 {spotResult.checkedCount} 个：

@@ -578,6 +578,8 @@ export const OffloadQueueView: React.FC<OffloadQueueViewProps> = ({
                     <Lock className="h-4 w-4 text-slate-400" />
                   ) : item.mediaType === 'video' ? (
                     <Film className="h-5 w-5 text-slate-400" />
+                  ) : item.mediaType === 'file' ? (
+                    <FileArchive className="h-5 w-5 text-slate-500" />
                   ) : (
                     <ImageIcon className="h-5 w-5 text-slate-400" />
                   )}

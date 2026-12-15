@@ -388,7 +388,13 @@ function registerIpcHandlers(): void {
     const result = await dialog.showOpenDialog(mainWindow, {
       title,
       properties: ['openFile', 'openDirectory', 'multiSelections'],
-      filters: [{ name: 'Cryptomator Cipher Files', extensions: ['c9r', 'c9s', 'cryptomator'] }]
+      filters: [
+        {
+          name: 'Cryptomator 密文与元数据',
+          extensions: ['c9r', 'c9s', 'cryptomator', 'bkup']
+        },
+        { name: '所有文件', extensions: ['*'] }
+      ]
     });
     if (result.canceled) return [];
     return result.filePaths;
@@ -712,7 +718,12 @@ function registerIpcHandlers(): void {
     'verify:spot-check',
     (_evt, vaultId: string, unlockedDir: string, sampleLimit = 20) => {
       const expectedHashes = db.getActiveMediaHashesByRelPath(vaultId);
-      return spotCheckUnlockedMedia(unlockedDir, sampleLimit, expectedHashes);
+      return spotCheckUnlockedMedia(unlockedDir, sampleLimit, expectedHashes, {
+        vaultId,
+        onProgress: (progress) => {
+          mainWindow?.webContents.send('verify:spot-check-progress', progress);
+        }
+      });
     }
   );
 

@@ -7,6 +7,7 @@ import type {
   MediaVaultAPI,
   OffloadQueueAction,
   ScanProgress,
+  SpotCheckProgress,
   UpdateVaultInput,
   VaultWithStatus,
   VerificationProgress
@@ -108,6 +109,12 @@ const api: MediaVaultAPI = {
   },
   spotCheckRestoredMedia: (vaultId: string, unlockedDir: string, sampleLimit = 20) =>
     ipcRenderer.invoke('verify:spot-check', vaultId, unlockedDir, sampleLimit),
+  onSpotCheckProgress: (callback: (progress: SpotCheckProgress) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: SpotCheckProgress) =>
+      callback(progress);
+    ipcRenderer.on('verify:spot-check-progress', handler);
+    return () => ipcRenderer.removeListener('verify:spot-check-progress', handler);
+  },
   listVerificationHistory: (vaultId: string) => ipcRenderer.invoke('verify:history', vaultId),
   autoPlaceDownloadedCiphers: (vaultId: string, sourcePaths: string[]) =>
     ipcRenderer.invoke('verify:auto-place-ciphers', vaultId, sourcePaths),

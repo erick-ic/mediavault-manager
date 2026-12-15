@@ -1,6 +1,6 @@
 export type VaultLockState = 'unlocked' | 'locked' | 'path_missing';
 
-export type MediaType = 'photo' | 'video';
+export type MediaType = 'photo' | 'video' | 'file';
 
 export type MediaLifecycleState = 'active' | 'missing' | 'deleted';
 
@@ -248,6 +248,7 @@ export type MediaFilterCategory =
   | 'all'
   | 'photos'
   | 'videos'
+  | 'files'
   | 'favorites'
   | 'recent'
   | 'unbacked_up'
@@ -289,6 +290,7 @@ export interface VaultStats {
   totalCount: number;
   photoCount: number;
   videoCount: number;
+  fileCount: number;
   totalBytes: number;
   localActiveCount: number;
   localActiveBytes: number;
@@ -516,6 +518,7 @@ export interface CloudAuditPlan {
   verifiedCriticalMeta: number;
   lastAuditAt: string | null;
   targets: CloudAuditTargetItem[];
+  criticalMetaTargets?: CloudAuditTargetItem[];
 }
 
 export type CloudAuditCheckStatus = 'verified' | 'corrupted' | 'unmatched';
@@ -537,6 +540,14 @@ export interface CloudAuditProgress {
   totalFiles: number;
   processedBytes: number;
   totalBytes: number;
+}
+
+export interface SpotCheckProgress {
+  vaultId: string;
+  phase: 'discovering' | 'checking';
+  processedFiles: number;
+  totalFiles: number;
+  currentFileName: string | null;
 }
 
 export interface CloudAuditVerifyResult {
@@ -725,6 +736,7 @@ export interface MediaVaultAPI {
     unlockedDir: string,
     sampleLimit?: number
   ) => Promise<SpotCheckResult>;
+  onSpotCheckProgress: (callback: (progress: SpotCheckProgress) => void) => () => void;
   listVerificationHistory: (vaultId: string) => Promise<VerificationHistoryRecord[]>;
   autoPlaceDownloadedCiphers: (
     vaultId: string,

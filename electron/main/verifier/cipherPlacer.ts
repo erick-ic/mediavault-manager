@@ -22,6 +22,10 @@ interface KnownCipherLocation {
  * 2. Never overwrites existing files at the destination path.
  * 3. Verifies exact file size & SHA-256 (when available) before copying.
  */
+function normalizeDownloadedBaseName(fileName: string): string {
+  return fileName.replace(/\s*\(\d+\)(?=\.[^.]+$)/, '');
+}
+
 export async function autoPlaceDownloadedCipherFiles(
   db: VaultDatabase,
   vaultId: string,
@@ -85,7 +89,8 @@ export async function autoPlaceDownloadedCipherFiles(
 
   for (const srcPath of candidateFiles) {
     const fileName = path.basename(srcPath);
-    const candidates = byBaseName.get(fileName);
+    const normalizedName = normalizeDownloadedBaseName(fileName);
+    const candidates = byBaseName.get(fileName) ?? byBaseName.get(normalizedName);
 
     if (!candidates || candidates.length === 0) {
       unmatchedCount += 1;
@@ -190,7 +195,7 @@ function collectC9rFiles(dir: string, out: string[]): void {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
       collectC9rFiles(full, out);
-    } else if (e.isFile() && e.name.endsWith('.c9r')) {
+    } else if (e.isFile() && (e.name.endsWith('.c9r') || e.name.endsWith('.c9s'))) {
       out.push(full);
     }
   }

@@ -5,6 +5,7 @@ import {
   Cloud,
   CloudUpload,
   Copy,
+  FileArchive,
   FileWarning,
   Film,
   FolderPlus,
@@ -148,6 +149,7 @@ const EMPTY_STATS: VaultStats = {
   totalCount: 0,
   photoCount: 0,
   videoCount: 0,
+  fileCount: 0,
   totalBytes: 0,
   localActiveCount: 0,
   localActiveBytes: 0,
@@ -1087,6 +1089,17 @@ export function App() {
                 }}
               />
               <SidebarItem
+                icon={<FileArchive className="h-4 w-4" />}
+                label="文档/压缩包"
+                badge={stats.fileCount}
+                active={section === 'library' && !activeTagId && category === 'files'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('files');
+                }}
+              />
+              <SidebarItem
                 icon={<Star className="h-4 w-4" />}
                 label="收藏"
                 badge={stats.favoriteCount}
@@ -1510,7 +1523,7 @@ export function App() {
 
         {/* Floating Scan Progress / Result Toast (top-right, below toolbar so controls are never blocked) */}
         {activeVault && scanProgress.phase !== 'idle' && scanProgress.message && (
-          <div className="glass-modal fixed top-[72px] right-5 z-40 flex max-w-md items-center gap-3 rounded-2xl border border-slate-900/8 px-4 py-3 text-[12px] text-slate-700 shadow-lg">
+          <div className="glass-modal fixed top-[72px] right-5 z-40 flex max-w-xl items-center gap-3 rounded-2xl border border-slate-900/8 px-4 py-3 text-[12px] text-slate-700 shadow-lg">
             <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-slate-900/[0.06] text-slate-700">
               {isScanning ? (
                 <RefreshCw className="h-3.5 w-3.5 animate-spin" />
@@ -1519,8 +1532,8 @@ export function App() {
               )}
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 font-medium leading-snug text-slate-900">
-                <span className="truncate">{scanProgress.message}</span>
+              <div className="flex flex-wrap items-center gap-2 font-medium leading-snug text-slate-900">
+                <span>{scanProgress.message}</span>
                 {isScanning && scanProgress.totalFiles > 0 && (
                   <span className="shrink-0 rounded-md bg-slate-900/[0.06] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-slate-700">
                     {scanProgress.processedFiles}/{scanProgress.totalFiles}

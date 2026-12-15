@@ -18,6 +18,7 @@ import type {
   MediaQueryOptions,
   MediaQueryResult,
   MediaStorageTier,
+  MediaType,
   OffloadQueueAction,
   RetainedManifestEntry,
   SnapshotFolderSummary,
@@ -36,7 +37,7 @@ export interface UpsertMediaInput {
   vaultId: string;
   relativePath: string;
   fileName: string;
-  mediaType: 'photo' | 'video';
+  mediaType: MediaType;
   mimeExt: string;
   fileSize: number;
   mtimeMs: number;
@@ -89,7 +90,7 @@ export class VaultDatabase {
         vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
         relative_path TEXT NOT NULL,
         file_name TEXT NOT NULL,
-        media_type TEXT NOT NULL CHECK (media_type IN ('photo', 'video')),
+        media_type TEXT NOT NULL CHECK (media_type IN ('photo', 'video', 'file')),
         mime_ext TEXT NOT NULL,
         file_size INTEGER NOT NULL,
         mtime_ms INTEGER NOT NULL,
@@ -288,6 +289,69 @@ export class VaultDatabase {
     this.db.exec(
       `CREATE INDEX IF NOT EXISTS idx_media_vault_tier ON media_items(vault_id, storage_tier)`
     );
+
+    // Upgrade legacy media_items CHECK constraint from ('photo', 'video') to ('photo', 'video', 'file')
+    // safely with foreign_keys OFF so referencing rows (tags, events, mappings, queue, offloaded) stay intact.
+    const mediaTableDef = this.db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media_items'`)
+      .get() as { sql?: string } | undefined;
+    if (mediaTableDef?.sql && !mediaTableDef.sql.includes(`'file'`)) {
+      this.db.pragma('foreign_keys = OFF');
+      try {
+        const rebuildMediaTx = this.db.transaction(() => {
+          this.db.exec(`
+            CREATE TABLE media_items_new (
+              id TEXT PRIMARY KEY,
+              vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+              relative_path TEXT NOT NULL,
+              file_name TEXT NOT NULL,
+              media_type TEXT NOT NULL CHECK (media_type IN ('photo', 'video', 'file')),
+              mime_ext TEXT NOT NULL,
+              file_size INTEGER NOT NULL,
+              mtime_ms INTEGER NOT NULL,
+              content_sha256 TEXT,
+              width INTEGER,
+              height INTEGER,
+              duration_sec REAL,
+              created_at TEXT NOT NULL,
+              modified_at TEXT NOT NULL,
+              first_seen_at TEXT NOT NULL,
+              is_favorite INTEGER NOT NULL DEFAULT 0,
+              lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle_state IN ('active', 'missing', 'deleted')),
+              backup_state TEXT NOT NULL DEFAULT 'unbacked_up' CHECK (backup_state IN ('unbacked_up', 'in_batch', 'backed_up_confirmed')),
+              has_thumbnail INTEGER NOT NULL DEFAULT 0,
+              last_batch_id TEXT,
+              storage_tier TEXT NOT NULL DEFAULT 'local',
+              offloaded_at TEXT,
+              UNIQUE(vault_id, relative_path)
+            );
+            INSERT INTO media_items_new (
+              id, vault_id, relative_path, file_name, media_type, mime_ext,
+              file_size, mtime_ms, content_sha256, width, height, duration_sec,
+              created_at, modified_at, first_seen_at, is_favorite, lifecycle_state,
+              backup_state, has_thumbnail, last_batch_id, storage_tier, offloaded_at
+            )
+            SELECT
+              id, vault_id, relative_path, file_name, media_type, mime_ext,
+              file_size, mtime_ms, content_sha256, width, height, duration_sec,
+              created_at, modified_at, first_seen_at, is_favorite, lifecycle_state,
+              backup_state, has_thumbnail, last_batch_id, storage_tier, offloaded_at
+            FROM media_items;
+            DROP TABLE media_items;
+            ALTER TABLE media_items_new RENAME TO media_items;
+            CREATE INDEX IF NOT EXISTS idx_media_vault_state ON media_items(vault_id, lifecycle_state);
+            CREATE INDEX IF NOT EXISTS idx_media_vault_sha ON media_items(vault_id, content_sha256);
+            CREATE INDEX IF NOT EXISTS idx_media_vault_type ON media_items(vault_id, media_type);
+            CREATE INDEX IF NOT EXISTS idx_media_vault_backup ON media_items(vault_id, backup_state);
+            CREATE INDEX IF NOT EXISTS idx_media_vault_tier ON media_items(vault_id, storage_tier);
+          `);
+        });
+        rebuildMediaTx();
+        safeLog.info('Database', 'Migrated media_items constraint to support file media_type');
+      } finally {
+        this.db.pragma('foreign_keys = ON');
+      }
+    }
 
     const snapCols = this.db
       .prepare(`PRAGMA table_info(cipher_snapshots)`)
@@ -919,6 +983,8 @@ export class VaultDatabase {
         conditions.push(`m.media_type = 'photo'`);
       } else if (category === 'videos') {
         conditions.push(`m.media_type = 'video'`);
+      } else if (category === 'files') {
+        conditions.push(`m.media_type = 'file'`);
       } else if (category === 'favorites') {
         conditions.push(`m.is_favorite = 1`);
       } else if (category === 'unbacked_up') {
@@ -992,6 +1058,7 @@ export class VaultDatabase {
           COUNT(CASE WHEN lifecycle_state = 'active' THEN 1 END) AS total_count,
           COUNT(CASE WHEN lifecycle_state = 'active' AND media_type = 'photo' THEN 1 END) AS photo_count,
           COUNT(CASE WHEN lifecycle_state = 'active' AND media_type = 'video' THEN 1 END) AS video_count,
+          COUNT(CASE WHEN lifecycle_state = 'active' AND media_type = 'file' THEN 1 END) AS file_count,
           COALESCE(SUM(CASE WHEN lifecycle_state = 'active' THEN file_size ELSE 0 END), 0) AS total_bytes,
           COUNT(CASE WHEN lifecycle_state = 'active' AND storage_tier = 'local' THEN 1 END) AS local_active_count,
           COALESCE(SUM(CASE WHEN lifecycle_state = 'active' AND storage_tier = 'local' THEN file_size ELSE 0 END), 0) AS local_active_bytes,
@@ -1036,6 +1103,7 @@ export class VaultDatabase {
       totalCount: Number(row.total_count ?? 0),
       photoCount: Number(row.photo_count ?? 0),
       videoCount: Number(row.video_count ?? 0),
+      fileCount: Number(row.file_count ?? 0),
       totalBytes: Number(row.total_bytes ?? 0),
       localActiveCount: Number(row.local_active_count ?? 0),
       localActiveBytes: Number(row.local_active_bytes ?? 0),
@@ -1697,7 +1765,8 @@ export class VaultDatabase {
       vaultId: String(row.vault_id),
       relativePath: String(row.relative_path),
       fileName: String(row.file_name),
-      mediaType: row.media_type === 'video' ? 'video' : 'photo',
+      mediaType:
+        row.media_type === 'video' ? 'video' : row.media_type === 'file' ? 'file' : 'photo',
       mimeExt: String(row.mime_ext),
       fileSize: Number(row.file_size),
       mtimeMs: Number(row.mtime_ms),
@@ -2182,7 +2251,7 @@ export class VaultDatabase {
       cipherSha256: r.cipher_sha256 ? String(r.cipher_sha256) : null,
       contentSha256: r.content_sha256 ? String(r.content_sha256) : null,
       fileSize: Number(r.file_size),
-      mediaType: r.media_type === 'video' ? 'video' : 'photo',
+      mediaType: r.media_type === 'video' ? 'video' : r.media_type === 'file' ? 'file' : 'photo',
       storageTier:
         String(r.storage_tier ?? 'local') === 'cloud_archived' ? 'cloud_archived' : 'local',
       lifecycleState: String(r.lifecycle_state) === 'missing' ? 'missing' : 'active',

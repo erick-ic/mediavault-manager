@@ -22,11 +22,22 @@ interface SnapshotEntryLite {
   isCriticalMeta: boolean;
 }
 
+/**
+ * Normalizes OS / Baidu Netdisk duplicate-download filename suffixes like
+ * `name(1).c9s`, `name (2).c9s`, `dir(1).c9r`, `contents(3).c9r` back to their
+ * canonical basename so multiple same-name files downloaded to one temp folder
+ * can still be matched by exact fileSize + SHA-256.
+ */
+function normalizeDownloadedBaseName(fileName: string): string {
+  return fileName.replace(/\s*\(\d+\)(?=\.[^.]+$)/, '');
+}
+
 function isCloudAuditCandidateFile(fileName: string): boolean {
   return (
     fileName.endsWith('.c9r') ||
     fileName.endsWith('.c9s') ||
-    fileName.endsWith('.cryptomator')
+    fileName.endsWith('.cryptomator') ||
+    fileName.endsWith('.bkup')
   );
 }
 
@@ -172,7 +183,7 @@ export function generateCloudAuditPlan(
     return base.endsWith('.c9r') && base !== 'contents.c9r';
   };
 
-  // 1. Prioritize 1 unverified root vault config (`masterkey.cryptomator` or `vault.cryptomator`)
+  // 1. Prioritize ALL unverified critical metadata (root keys first, then unverified dirid/dir/name.c9s)
   for (const rootMeta of ['masterkey.cryptomator', 'vault.cryptomator']) {
     if (targets.length >= limit) break;
     const entry = entries.get(rootMeta);
@@ -180,8 +191,21 @@ export function generateCloudAuditPlan(
     const audit = auditMap.get(rootMeta);
     if (!audit || audit.lastVerifiedSha256 !== entry.cipherSha256) {
       pushTarget(rootMeta, entry, 'critical_meta');
-      break;
     }
+  }
+  const unverifiedTreeMeta: Array<[string, SnapshotEntryLite]> = [];
+  for (const [relPath, entry] of entries.entries()) {
+    if (selectedPaths.has(relPath)) continue;
+    if (!(entry.isCriticalMeta || isCriticalCipherMeta(relPath))) continue;
+    const audit = auditMap.get(relPath);
+    if (!audit || audit.lastVerifiedSha256 !== entry.cipherSha256) {
+      unverifiedTreeMeta.push([relPath, entry]);
+    }
+  }
+  unverifiedTreeMeta.sort((a, b) => a[0].localeCompare(b[0]));
+  for (const [relPath, entry] of unverifiedTreeMeta) {
+    if (targets.length >= limit) break;
+    pushTarget(relPath, entry, 'critical_meta');
   }
 
   // 2. Pick up to 2 media files from the latest confirmed batch (prefer unverified)
@@ -244,12 +268,42 @@ export function generateCloudAuditPlan(
     }
   }
 
+  // Build complete list of all critical metadata files (root keys + dir.c9r / dirid.c9r / name.c9s)
+  const criticalMetaTargets: CloudAuditTargetItem[] = [];
+  for (const [relPath, entry] of entries.entries()) {
+    const isMeta = entry.isCriticalMeta || isCriticalCipherMeta(relPath);
+    if (!isMeta) continue;
+    const audit = auditMap.get(relPath);
+    const validAudit = audit && audit.lastVerifiedSha256 === entry.cipherSha256 ? audit : null;
+    criticalMetaTargets.push({
+      cipherRelPath: relPath,
+      fileName: path.posix.basename(relPath),
+      fileSize: entry.fileSize,
+      isCriticalMeta: true,
+      lastVerifiedAt: validAudit ? validAudit.lastVerifiedAt : null,
+      verifyCount: validAudit ? validAudit.verifyCount : 0,
+      matchedPlainName: plainNameMap.get(relPath) ?? null,
+      reasonTag: 'critical_meta'
+    });
+  }
+  criticalMetaTargets.sort((a, b) => {
+    // Root vault configs first, then unverified before verified, then path order
+    const aRoot = a.cipherRelPath.includes('/') ? 1 : 0;
+    const bRoot = b.cipherRelPath.includes('/') ? 1 : 0;
+    if (aRoot !== bRoot) return aRoot - bRoot;
+    const aVer = a.lastVerifiedAt ? 1 : 0;
+    const bVer = b.lastVerifiedAt ? 1 : 0;
+    if (aVer !== bVer) return aVer - bVer;
+    return a.cipherRelPath.localeCompare(b.cipherRelPath);
+  });
+
   return {
     hasSnapshot: true,
     snapshotId: latest.snapshotId,
     batchNumber: latest.batchNumber,
     ...stats,
-    targets
+    targets,
+    criticalMetaTargets
   };
 }
 
@@ -316,7 +370,13 @@ export async function verifyDownloadedCloudSamples(
   let totalBytes = 0;
   for (const srcPath of rawPaths) {
     const fileName = path.basename(srcPath);
-    if (skeletonOnly && !byBaseName.has(fileName) && !isCriticalCipherMeta(fileName)) {
+    const normalizedName = normalizeDownloadedBaseName(fileName);
+    if (
+      skeletonOnly &&
+      !byBaseName.has(fileName) &&
+      !byBaseName.has(normalizedName) &&
+      !isCriticalCipherMeta(normalizedName)
+    ) {
       continue;
     }
     try {
@@ -370,7 +430,8 @@ export async function verifyDownloadedCloudSamples(
       if (idx >= candidateFiles.length) break;
 
       const { srcPath, fileName, size } = candidateFiles[idx];
-      const candidates = byBaseName.get(fileName);
+      const normalizedName = normalizeDownloadedBaseName(fileName);
+      const candidates = byBaseName.get(fileName) ?? byBaseName.get(normalizedName);
 
       if (!candidates || candidates.length === 0) {
         totalCheckedBytes += size;

@@ -4,6 +4,8 @@ import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import type {
+  MediaType,
+  SpotCheckProgress,
   SpotCheckResult,
   VerificationIssueItem,
   VerificationMode,
@@ -298,14 +300,36 @@ export async function verifyCipherDirectoryAgainstSnapshot(
 export async function spotCheckUnlockedMedia(
   unlockedDir: string,
   sampleLimit = 20,
-  expectedHashByRelPath?: Map<string, string>
+  expectedHashByRelPath?: Map<string, string>,
+  options?: {
+    vaultId?: string;
+    onProgress?: (progress: SpotCheckProgress) => void;
+  }
 ): Promise<SpotCheckResult> {
   const resolved = path.resolve(unlockedDir);
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
     throw new Error('解锁目录不存在或无法访问');
   }
 
-  const allMedia: Array<{ fullPath: string; relPath: string; mediaType: 'photo' | 'video' }> = [];
+  const vaultId = options?.vaultId ?? '';
+  const emitProgress = (
+    phase: SpotCheckProgress['phase'],
+    processedFiles: number,
+    totalFiles: number,
+    currentFileName: string | null
+  ) => {
+    options?.onProgress?.({
+      vaultId,
+      phase,
+      processedFiles,
+      totalFiles,
+      currentFileName
+    });
+  };
+
+  emitProgress('discovering', 0, 0, null);
+
+  const allMedia: Array<{ fullPath: string; relPath: string; mediaType: MediaType }> = [];
   await walkMediaFiles(resolved, resolved, allMedia);
 
   const selected =
@@ -321,7 +345,11 @@ export async function spotCheckUnlockedMedia(
   const unreadablePaths: string[] = [];
   const hashMismatchPaths: string[] = [];
 
-  for (const item of selected) {
+  for (let i = 0; i < selected.length; i += 1) {
+    const item = selected[i];
+    const fileName = path.posix.basename(item.relPath);
+    emitProgress('checking', i, selected.length, fileName);
+
     const expectedSha = expectedHashByRelPath?.get(item.relPath);
     let hashOk = true;
 
@@ -343,13 +371,17 @@ export async function spotCheckUnlockedMedia(
     const decodeOk =
       item.mediaType === 'photo'
         ? await checkPhotoReadable(item.fullPath)
-        : await checkVideoReadable(item.fullPath);
+        : item.mediaType === 'video'
+          ? await checkVideoReadable(item.fullPath)
+          : await checkFileReadable(item.fullPath);
 
     if (decodeOk && hashOk) {
       readableCount += 1;
     } else {
       unreadablePaths.push(item.relPath);
     }
+
+    emitProgress('checking', i + 1, selected.length, fileName);
   }
 
   safeLog.info('RestoreVerifier', 'Completed unlocked media spot check', {
@@ -370,6 +402,20 @@ export async function spotCheckUnlockedMedia(
     hashVerifiedCount,
     hashMismatchPaths
   };
+}
+
+async function checkFileReadable(fullPath: string): Promise<boolean> {
+  let handle: fsPromises.FileHandle | null = null;
+  try {
+    handle = await fsPromises.open(fullPath, 'r');
+    const buf = Buffer.alloc(64);
+    await handle.read(buf, 0, buf.length, 0);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 }
 
 async function checkPhotoReadable(fullPath: string): Promise<boolean> {
@@ -431,7 +477,7 @@ async function walkAllFiles(
 async function walkMediaFiles(
   rootDir: string,
   currentDir: string,
-  out: Array<{ fullPath: string; relPath: string; mediaType: 'photo' | 'video' }>
+  out: Array<{ fullPath: string; relPath: string; mediaType: MediaType }>
 ): Promise<void> {
   let entries;
   try {

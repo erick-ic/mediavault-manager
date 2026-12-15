@@ -6,6 +6,8 @@ import {
   Cloud,
   CloudDownload,
   ExternalLink,
+  FileArchive,
+  FileText,
   FolderSearch,
   Play,
   X
@@ -90,14 +92,14 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
         </div>
 
         <div className="titlebar-no-drag flex shrink-0 items-center gap-2">
-          {!isUnavailable && item.mediaType === 'video' && (
+          {!isUnavailable && (item.mediaType === 'video' || item.mediaType === 'file') && (
             <button
               type="button"
               onClick={() => void window.mediaVault.openMediaWithSystemPlayer(item.vaultId, item.id)}
               className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 text-[12px] font-medium text-white transition-colors hover:bg-white/20"
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              系统播放器打开
+              {item.mediaType === 'video' ? '系统播放器打开' : '系统默认应用打开'}
             </button>
           )}
           {!isUnavailable && (
@@ -192,6 +194,45 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 生成云盘按需下载清单
               </button>
             )}
+          </div>
+        ) : item.mediaType === 'file' ? (
+          <div className="flex max-w-md flex-col items-center rounded-2xl border border-white/15 bg-white/8 p-8 text-center backdrop-blur-md">
+            <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white/12 text-white">
+              {['.zip', '.7z', '.rar', '.tar', '.gz', '.tgz', '.bz2', '.xz'].includes(
+                item.mimeExt.toLowerCase()
+              ) ? (
+                <FileArchive className="h-8 w-8" />
+              ) : (
+                <FileText className="h-8 w-8" />
+              )}
+            </div>
+            <div className="mt-4 break-all text-[15px] font-semibold text-white">
+              {item.fileName}
+            </div>
+            <div className="mt-1.5 text-[12px] text-white/65">
+              {item.mimeExt.replace('.', '').toUpperCase()} · {formatBytes(item.fileSize)}
+            </div>
+            <p className="mt-2.5 text-[12px] leading-relaxed text-white/65">
+              文档与压缩包不支持内置渲染预览，可调用 macOS 系统默认应用直接打开，或在 Finder 中定位原文件。
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => void window.mediaVault.openMediaWithSystemPlayer(item.vaultId, item.id)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-white px-4 text-[12.5px] font-medium text-slate-900 transition-colors hover:bg-white/90"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                用系统默认应用打开
+              </button>
+              <button
+                type="button"
+                onClick={() => onReveal(item)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-4 text-[12.5px] font-medium text-white transition-colors hover:bg-white/20"
+              >
+                <FolderSearch className="h-3.5 w-3.5" />
+                在 Finder 中显示
+              </button>
+            </div>
           </div>
         ) : item.mediaType === 'photo' ? (
           <img
