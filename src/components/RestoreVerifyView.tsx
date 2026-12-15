@@ -1,8 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
+  Archive,
+  BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Cloud,
   Copy,
   DatabaseBackup,
   Download,
@@ -19,24 +25,196 @@ import {
 } from 'lucide-react';
 import type {
   AutoPlaceCipherResult,
+  CloudAuditPlan,
+  CloudAuditProgress,
+  CloudAuditVerifyResult,
   ConfirmedSnapshotInfo,
+  SkeletonExportResult,
+  SkeletonRestoreResult,
   SpotCheckResult,
+  VaultTopologyReport,
   VaultWithStatus,
+  VerificationProgress,
   VerificationReport
 } from '@shared/types';
 import { formatBytes, formatDateTime } from '../utils/format';
+import { renderHighlightedGuideText } from '../utils/highlightUiRefs';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface RestoreVerifyViewProps {
   vault: VaultWithStatus;
   spotCheckSampleLimit: number;
+  initialTab?: VerifyTabKey | null;
+  onConsumeInitialTab?: () => void;
   onRebuildIndex: () => void;
   onDatabaseImported: () => Promise<void>;
+}
+
+type VerifyTabKey =
+  | 'cloud_audit'
+  | 'cipher_verify'
+  | 'unlocked_media'
+  | 'quick_restore'
+  | 'migration';
+
+const MODE_SCENARIOS: Record<
+  VerifyTabKey,
+  {
+    subtitle: string;
+    items: Array<{ title: string; method: string }>;
+  }
+> = {
+  cloud_audit: {
+    subtitle: '用于定期抽查百度网盘上的密文是否完好，防止云端静默损坏或骨架遗漏',
+    items: [
+      {
+        title: '每 1~2 个月例行云端健康抽检',
+        method:
+          '在步骤 1 复制 3~6 个推荐密文名，粘贴到百度网盘搜索框下载到任意临时目录；再在步骤 2 点「选择下载文件立即校验」核对 SHA-256，验完直接删除临时目录。'
+      },
+      {
+        title: '大批量归档释放本地空间前的云端复核',
+        method:
+          '准备清空几十/上百 GB 本地大视频前，先点「换一批抽检」重点抽出最新批次或从未校验过的文件，确认云端原件真哈希 100% 完好后再去「待执行队列」释放本地空间。'
+      },
+      {
+        title: '防全盘失联：全量骨架专项核对',
+        method:
+          '从百度网盘下载所有 .cryptomator、dir.c9r、dirid.c9r、name.c9s 极小元数据文件，点「全量骨架专项核对」一次性确认云端目录树完整无缺失，避免文件都在却无法解锁。'
+      },
+      {
+        title: '抽检报「校验异常」或「未匹配」时的处理',
+        method:
+          '先确认下载未中断；若复测仍报异常，说明云端该密文已损坏，趁本机还有原件时在「网盘上传批次」或 Finder 定位对应 .c9r 重新上传并覆盖网盘文件。'
+      }
+    ]
+  },
+  cipher_verify: {
+    subtitle: '用于核对本地保险库或外部冷备目录的密文完整性、排查结构冲突以及导出/补齐骨架急救包',
+    items: [
+      {
+        title: '本机保险库打不开、提示损坏或文件夹丢失',
+        method:
+          '锁定 Cryptomator 后选「本地保险库目录」点「开始密文完整性核对」定位缺失/损坏项（已归档项自动跳过不误报）；若缺失关键元数据，直接点「补齐缺失骨架」导入最新 .mvskeleton 修复。'
+      },
+      {
+        title: '外接移动硬盘 / NAS 冷备盘定期全量核对',
+        method:
+          '插入冷备盘后切换至「外部恢复 / 冷备目录」并选定冷备密文目录，选择最新已确认快照点「开始密文完整性核对」，逐文件比对 SHA-256 确认冷备盘无坏道或漏拷。'
+      },
+      {
+        title: '从百度网盘整库下载后的完整度验收',
+        method:
+          '将网盘整库下载到独立暂存目录（切勿覆盖正式库），切换至「外部恢复 / 冷备目录」执行核对，确认 0 缺失、0 损坏后再用 Cryptomator 解锁使用。'
+      },
+      {
+        title: '排查同步冲突副本 (1) 或截断密文',
+        method:
+          '点击「体检密文结构」（支持本地或外部目录），自动扫描小于 68 字节的截断密文、(1) 冲突副本、孤立 name.c9s 与缺失 dirid.c9r，提前排除静默故障。'
+      },
+      {
+        title: '目录变动或修改密码后更新骨架急救包',
+        method:
+          '每当新建/重命名/移动文件夹、新增超长文件名或修改 Cryptomator 密码后，点「导出骨架急救包」生成 .mvskeleton，存至 iCloud Drive 或离线 U 盘与百度网盘隔离冷备。'
+      },
+      {
+        title: '异地仅下载少数 .c9r，配合骨架包临时解锁取出',
+        method:
+          '新建空目录设为「外部恢复 / 冷备目录」→ 点「补齐外部目录骨架」导入 .mvskeleton 瞬间铺好钥匙与目录树 → 放入网盘下回的少量 .c9r → 用 Cryptomator 打开该目录即可直接解锁取出，无需下全库。'
+      }
+    ]
+  },
+  unlocked_media: {
+    subtitle: '用于解锁只读态下真实解码抽查图片/视频可读性，以及异常时无损重建本地加密索引',
+    items: [
+      {
+        title: '整库恢复或批量归位后的真实可读性验收',
+        method:
+          '用 Cryptomator 解锁保险库（推荐只读模式），点「开始抽查」，系统自动解码抽查图片/视频并核对全内容 SHA-256，排除“大小正常但花屏/打不开”的暗伤。'
+      },
+      {
+        title: '长时间未打开后的本地活跃资产巡检',
+        method:
+          '隔几个月再次使用时，在解锁只读态执行一次随机抽查（可在「设置」中调高抽查样本数），验证本机 SSD 现存原件未发生静默比特翻转。'
+      },
+      {
+        title: '缩略图裂图、时长缺失或索引不同步时修复',
+        method:
+          '解锁保险库后点「重建全量索引」，重新计算所有文件 SHA-256 与加密缩略图；绝不改动硬盘原件，已有标签、收藏、批次账本与「已归档」状态全部保留。'
+      },
+      {
+        title: '抽查报「无法解码」或「哈希不一致」时的补救',
+        method:
+          '记下异常文件的相对路径，去图库右侧详情栏复制其密文路径，从百度网盘或冷备盘重下该 .c9r，锁定后在「本机快速恢复」中补回替换。'
+      }
+    ]
+  },
+  quick_restore: {
+    subtitle: '用于将百度网盘下回的单个或多个 .c9r 密文校验后精准放回本机原始子目录',
+    items: [
+      {
+        title: '取回「已归档」至云端的大视频/照片原件',
+        method:
+          '在左侧「已归档」勾选目标文件点「云盘下载清单」→ 从百度网盘下载 .c9r 到任意临时目录（无需自建子目录）→ 锁定 Cryptomator → 在本页选中文件或文件夹，校验 SHA-256 自动归位并切回本地活跃状态。'
+      },
+      {
+        title: '本地意外误删个别文件的原位无损补回',
+        method:
+          '在左侧「缺失文件」勾选误删项点「云盘下载清单」下载对应 .c9r → 锁定保险库后在本页一键归位（绝不覆盖已有文件），重新解锁即原样复活。'
+      },
+      {
+        title: '完整性核对发现缺失/损坏项后的定点修复',
+        method:
+          '在「密文与骨架核对」复制异常密文名，去百度网盘或冷备盘重新下载对应 .c9r，锁定后回到本页自动校验并精准归位。'
+      },
+      {
+        title: '从旧硬盘零散找回一批 .c9r 时的批量安全合并',
+        method:
+          '直接选中整个零散文件夹交由本页批量识别归位，系统自动按历史快照 SHA-256 过滤掉损坏或不属于本库的文件，防止错放污染保险库。'
+      }
+    ]
+  },
+  migration: {
+    subtitle: '用于跨设备迁移本地加密索引、标签、收藏、批次账本与云端归档记录',
+    items: [
+      {
+        title: '更换新 Mac 完整无缝迁移',
+        method:
+          '旧 Mac 设置强口令点「导出加密备份」生成 .mvbackup（scrypt + AES-256-GCM 加密），连同最新 .mvskeleton 拷到新 Mac；新机安装应用后点「导入备份还原」即可接续全部标签、批次与归档状态。'
+      },
+      {
+        title: '重装 macOS 或清理电脑后的极速恢复',
+        method:
+          '重装系统后无需重新扫描数百 GB 媒体和重打标签，直接导入 .mvbackup 即可瞬间恢复全部历史快照、确定保存清单与「已归档」记录。'
+      },
+      {
+        title: '大规模归档释放或清理前的账本快照兜底',
+        method:
+          '执行大批量「待执行队列」前顺手导出 .mvbackup，与 .mvskeleton 成对存放在 iCloud Drive 或离线 U 盘，形成完整双保险。'
+      },
+      {
+        title: '迁移口令安全与导入防错保护',
+        method:
+          '迁移口令独立于 Cryptomator 密码且无法找回，请妥善记录在密码管理器中；点「导入备份还原」时系统会先自动备份当前库，口令输错或中断不会损坏现有数据。'
+      }
+    ]
+  }
+};
+
+function formatElapsedMs(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(2)} 秒`;
+  const mins = Math.floor(sec / 60);
+  const remSec = Math.round(sec % 60);
+  return `${mins} 分 ${remSec} 秒`;
 }
 
 export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   vault,
   spotCheckSampleLimit,
+  initialTab,
+  onConsumeInitialTab,
   onRebuildIndex,
   onDatabaseImported
 }) => {
@@ -46,6 +224,18 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   const [stagingDir, setStagingDir] = useState<string>('');
 
   const [verifying, setVerifying] = useState(false);
+  const [verifyProgress, setVerifyProgress] = useState<VerificationProgress | null>(null);
+  const [topologyChecking, setTopologyChecking] = useState(false);
+  const [topologyReport, setTopologyReport] = useState<VaultTopologyReport | null>(null);
+  const [skeletonBusy, setSkeletonBusy] = useState(false);
+  const [skeletonExportResult, setSkeletonExportResult] = useState<SkeletonExportResult | null>(null);
+  const [skeletonRestoreResult, setSkeletonRestoreResult] = useState<SkeletonRestoreResult | null>(null);
+  const [cloudAuditPlan, setCloudAuditPlan] = useState<CloudAuditPlan | null>(null);
+  const [cloudAuditLoading, setCloudAuditLoading] = useState(false);
+  const [cloudAuditVerifying, setCloudAuditVerifying] = useState(false);
+  const [cloudAuditProgress, setCloudAuditProgress] = useState<CloudAuditProgress | null>(null);
+  const [cloudAuditDisplayPct, setCloudAuditDisplayPct] = useState(0);
+  const [cloudAuditResult, setCloudAuditResult] = useState<CloudAuditVerifyResult | null>(null);
   const [spotChecking, setSpotChecking] = useState(false);
   const [reportsByTarget, setReportsByTarget] = useState<{
     local: VerificationReport | null;
@@ -69,9 +259,15 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   } | null>(null);
 
   const isLocked = vault.lockState !== 'unlocked';
-  const [activeTab, setActiveTab] = useState<
-    'quick_restore' | 'cipher_verify' | 'unlocked_media' | 'migration'
-  >('quick_restore');
+  const [activeTab, setActiveTab] = useState<VerifyTabKey>(initialTab ?? 'cloud_audit');
+  const [showModeScenarios, setShowModeScenarios] = useState(true);
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+      onConsumeInitialTab?.();
+    }
+  }, [initialTab, onConsumeInitialTab]);
 
   const handleAutoPlaceCiphers = async () => {
     setNotice(null);
@@ -97,17 +293,166 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
     }
   };
 
+  const loadCloudAuditPlan = useCallback(
+    async (withMinSpin = false) => {
+      setCloudAuditLoading(true);
+      try {
+        const [plan] = await Promise.all([
+          window.mediaVault.getCloudAuditPlan(vault.id, 6),
+          withMinSpin ? new Promise((r) => setTimeout(r, 550)) : Promise.resolve()
+        ]);
+        setCloudAuditPlan(plan);
+      } finally {
+        setCloudAuditLoading(false);
+      }
+    },
+    [vault.id]
+  );
+
   const loadData = useCallback(async () => {
     const snaps = await window.mediaVault.listConfirmedSnapshots(vault.id);
     setSnapshots(snaps);
     setSelectedSnapshotId((prev) =>
       prev && snaps.some((s) => s.snapshotId === prev) ? prev : snaps[0]?.snapshotId ?? ''
     );
-  }, [vault.id]);
+    await loadCloudAuditPlan();
+  }, [vault.id, loadCloudAuditPlan]);
+
+  const handleVerifyCloudSamples = async (skeletonOnly: boolean) => {
+    setNotice(null);
+    const picked = await window.mediaVault.pickCipherFiles(
+      skeletonOnly
+        ? '选择从百度网盘下载的关键元数据文件或文件夹（.cryptomator / dir.c9r / dirid.c9r / name.c9s）'
+        : '选择从百度网盘下载的抽检文件或整个下载文件夹（无需还原目录结构）'
+    );
+    if (picked.length === 0) return;
+
+    const MIN_FEEDBACK_MS = 850;
+    const uiStartedAt = Date.now();
+    setCloudAuditVerifying(true);
+    setCloudAuditProgress(null);
+    setCloudAuditDisplayPct(14);
+    try {
+      const res = await window.mediaVault.verifyCloudAuditDownloads(vault.id, picked, {
+        skeletonOnly
+      });
+
+      // If verification finished very fast, smoothly animate progress to 100% so feedback is unmistakable
+      if (!res.cancelled) {
+        const elapsed = Date.now() - uiStartedAt;
+        if (elapsed < MIN_FEEDBACK_MS) {
+          setCloudAuditDisplayPct(72);
+          await new Promise((r) => setTimeout(r, Math.max(120, Math.round((MIN_FEEDBACK_MS - elapsed) * 0.45))));
+          setCloudAuditDisplayPct(100);
+          await new Promise((r) => setTimeout(r, Math.max(180, MIN_FEEDBACK_MS - (Date.now() - uiStartedAt))));
+        } else {
+          setCloudAuditDisplayPct(100);
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+
+      setCloudAuditResult(res);
+      await loadCloudAuditPlan();
+      if (res.corruptedCount > 0) {
+        setNotice({
+          type: 'error',
+          text: `发现 ${res.corruptedCount} 个云端文件大小或 SHA-256 异常！请核对下方明细并趁本地原件完好重新上传覆盖。`
+        });
+      }
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : '云端抽检校验失败' });
+    } finally {
+      setCloudAuditVerifying(false);
+      setCloudAuditProgress(null);
+      setCloudAuditDisplayPct(0);
+    }
+  };
+
+  const handleCancelCloudAudit = async () => {
+    await window.mediaVault.cancelCloudAudit(vault.id);
+  };
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    const unsubVerify = window.mediaVault.onVerificationProgress((progress) => {
+      if (progress.vaultId === vault.id) {
+        setVerifyProgress(progress);
+      }
+    });
+    const unsubAudit = window.mediaVault.onCloudAuditProgress((progress) => {
+      if (progress.vaultId === vault.id) {
+        setCloudAuditProgress(progress);
+        if (progress.totalFiles > 0) {
+          const pct = Math.min(100, Math.round((progress.processedFiles / progress.totalFiles) * 100));
+          setCloudAuditDisplayPct((prev) => Math.max(prev, pct));
+        }
+      }
+    });
+    return () => {
+      unsubVerify();
+      unsubAudit();
+    };
+  }, [vault.id]);
+
+  const handleTopologyCheck = async () => {
+    setTopologyChecking(true);
+    setNotice(null);
+    try {
+      const targetDir = verifyTarget === 'external' && stagingDir.trim() ? stagingDir.trim() : undefined;
+      const res = await window.mediaVault.inspectVaultTopology(vault.id, targetDir);
+      setTopologyReport(res);
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : '拓扑结构体检失败' });
+    } finally {
+      setTopologyChecking(false);
+    }
+  };
+
+  const handleExportSkeleton = async () => {
+    setSkeletonBusy(true);
+    setNotice(null);
+    try {
+      const res = await window.mediaVault.exportVaultSkeleton(vault.id);
+      if (res) {
+        setSkeletonExportResult(res);
+        setNotice({
+          type: 'success',
+          text: `骨架急救包导出成功！共打包 ${res.fileCount} 个关键元数据文件（原始 ${formatBytes(res.rawBytes)} → 压缩后 ${formatBytes(res.archiveBytes)}）。建议冷备到 U 盘或另一处存储。`,
+          revealPath: res.filePath
+        });
+      }
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : '骨架急救包导出失败' });
+    } finally {
+      setSkeletonBusy(false);
+    }
+  };
+
+  const handleRestoreSkeleton = async () => {
+    setSkeletonBusy(true);
+    setNotice(null);
+    try {
+      const targetDir = verifyTarget === 'external' && stagingDir.trim() ? stagingDir.trim() : undefined;
+      const res = await window.mediaVault.restoreVaultSkeleton(vault.id, {
+        targetDir,
+        overwriteExisting: false
+      });
+      if (res) {
+        setSkeletonRestoreResult(res);
+        setNotice({
+          type: 'success',
+          text: `骨架补齐完成：新恢复 ${res.restoredCount} 个缺失元数据，跳过已存在 ${res.skippedExistsCount} 个。`
+        });
+      }
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : '骨架急救包恢复失败' });
+    } finally {
+      setSkeletonBusy(false);
+    }
+  };
 
   const handlePickStaging = async () => {
     const dir = await window.mediaVault.pickDirectory('选择从云端下载的独立恢复暂存目录');
@@ -117,6 +462,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   const handleVerifyStaging = async () => {
     if (!selectedSnapshotId || !stagingDir.trim()) return;
     setVerifying(true);
+    setVerifyProgress(null);
     setNotice(null);
     try {
       const res = await window.mediaVault.verifyRestoreStagingDir(
@@ -131,12 +477,14 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
       setNotice({ type: 'error', text: err instanceof Error ? err.message : '校验失败' });
     } finally {
       setVerifying(false);
+      setVerifyProgress(null);
     }
   };
 
   const handleVerifyLocal = async () => {
     if (!selectedSnapshotId) return;
     setVerifying(true);
+    setVerifyProgress(null);
     setNotice(null);
     try {
       const res = await window.mediaVault.verifyLocalCipherIntegrity(vault.id, selectedSnapshotId);
@@ -147,6 +495,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
       setNotice({ type: 'error', text: err instanceof Error ? err.message : '本地巡检失败' });
     } finally {
       setVerifying(false);
+      setVerifyProgress(null);
     }
   };
 
@@ -156,6 +505,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
     setNotice(null);
     try {
       const res = await window.mediaVault.spotCheckRestoredMedia(
+        vault.id,
         vault.mountPointPath,
         spotCheckSampleLimit
       );
@@ -219,23 +569,23 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
         <div>
           <h1 className="text-[20px] font-semibold tracking-tight text-slate-900">恢复与完整性校验中心</h1>
           <p className="mt-0.5 text-[12px] text-slate-500">
-            按使用场景清晰分区：支持本机密文自动归位、SHA-256 完整性核对、解锁后媒体抽查重建与换机迁移。
+            按使用频次清晰分区：支持网盘云端抽检、密文与骨架核对、媒体真哈希抽查、误删快速恢复与换机迁移。
           </p>
         </div>
 
-        {/* Segmented Tab Switcher by Scenario */}
+        {/* Segmented Tab Switcher ordered by usage frequency */}
         <div className="glass-segmented inline-flex flex-wrap items-center gap-1 rounded-xl p-1">
           <button
             type="button"
-            onClick={() => setActiveTab('quick_restore')}
+            onClick={() => setActiveTab('cloud_audit')}
             className={`inline-flex h-8 items-center gap-1.5 rounded-[0.65rem] border px-3 text-[12px] font-medium transition-colors duration-150 ${
-              activeTab === 'quick_restore'
+              activeTab === 'cloud_audit'
                 ? 'accent-pill-active'
                 : 'border-transparent bg-transparent text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
             }`}
           >
-            <FolderInput className="h-3.5 w-3.5" />
-            本机快速恢复
+            <Cloud className="h-3.5 w-3.5" />
+            网盘云端抽检
           </button>
           <button
             type="button"
@@ -260,6 +610,18 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
           >
             <FileSearch className="h-3.5 w-3.5" />
             媒体抽查与索引
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('quick_restore')}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-[0.65rem] border px-3 text-[12px] font-medium transition-colors duration-150 ${
+              activeTab === 'quick_restore'
+                ? 'accent-pill-active'
+                : 'border-transparent bg-transparent text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
+            }`}
+          >
+            <FolderInput className="h-3.5 w-3.5" />
+            本机快速恢复
           </button>
           <button
             type="button"
@@ -303,6 +665,353 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
               关闭
             </button>
           </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 0: SIMPLE 2-STEP CLOUD AUDIT ==================== */}
+      {activeTab === 'cloud_audit' && (
+        <div className="space-y-4">
+          {!cloudAuditPlan || !cloudAuditPlan.hasSnapshot ? (
+            <section className="glass-panel rounded-2xl p-5">
+              <div className="flex items-center gap-2">
+                <Cloud className="h-4 w-4 text-slate-500" />
+                <h2 className="text-[14px] font-semibold text-slate-900">网盘云端抽检</h2>
+              </div>
+              <p className="mt-2 text-[12px] text-slate-500">
+                尚无已确认上传百度网盘的基准快照。请先在「网盘上传批次」中完成至少一次上传确认，之后即可在不下载全盘的前提下随时抽检云端数据。
+              </p>
+            </section>
+          ) : (
+            <>
+              {/* Step 1: Recommended Sample Checklist */}
+              <section className="glass-panel rounded-2xl p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-[11px] font-semibold text-white">
+                        1
+                      </span>
+                      <h3 className="text-[14px] font-semibold text-slate-900">
+                        复制文件名，到百度网盘搜索并下载
+                      </h3>
+                    </div>
+                    <p className="mt-1 text-[12px] text-slate-500">
+                      点击右侧「复制文件名」，粘贴到百度网盘客户端顶部搜索框即可秒定位，下载到任意临时文件夹（不需要按原目录存放）。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cloudAuditLoading}
+                    onClick={() => void loadCloudAuditPlan(true)}
+                    className="btn-base btn-secondary shrink-0"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${cloudAuditLoading ? 'animate-spin' : ''}`} />
+                    {cloudAuditLoading ? '抽取中...' : '换一批抽检'}
+                  </button>
+                </div>
+
+                <div className="mt-3.5 overflow-hidden rounded-xl border border-slate-200/80 bg-white/75 divide-y divide-slate-100">
+                  {cloudAuditPlan.targets.map((item) => (
+                    <div
+                      key={item.cipherRelPath}
+                      className="list-row-interactive flex items-center justify-between gap-3 px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              item.reasonTag === 'critical_meta'
+                                ? 'bg-purple-100 text-purple-700'
+                                : item.reasonTag === 'newest_batch'
+                                  ? 'bg-sky-100 text-sky-700'
+                                  : item.reasonTag === 'never_verified'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {item.reasonTag === 'critical_meta'
+                              ? '关键元数据'
+                              : item.reasonTag === 'newest_batch'
+                                ? '最新批次'
+                                : item.reasonTag === 'never_verified'
+                                  ? '从未抽检'
+                                  : '轮转复检'}
+                          </span>
+                          <span className="truncate font-mono text-[12px] font-medium text-slate-800" title={item.fileName}>
+                            {item.fileName}
+                          </span>
+                          <span className="shrink-0 text-[11px] text-slate-400">
+                            {formatBytes(item.fileSize)}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+                          <span className="truncate font-mono" title={item.cipherRelPath}>
+                            路径：{item.cipherRelPath}
+                          </span>
+                          {item.matchedPlainName && (
+                            <span className="text-slate-500">· 对应媒体：{item.matchedPlainName}</span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await navigator.clipboard.writeText(item.fileName);
+                          setCopiedIssuePath(`audit:${item.cipherRelPath}`);
+                          setTimeout(() => setCopiedIssuePath(null), 1600);
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        {copiedIssuePath === `audit:${item.cipherRelPath}` ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-600" />
+                            已复制
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            复制文件名
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Step 2: Select Downloaded Files & Verify Instantly */}
+              <section className="glass-panel rounded-2xl p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-[11px] font-semibold text-white">
+                        2
+                      </span>
+                      <h3 className="text-[14px] font-semibold text-slate-900">
+                        选择刚下载的文件一键校验 SHA-256
+                      </h3>
+                    </div>
+                    <p className="mt-1 text-[12px] text-slate-500">
+                      支持多选文件或直接选中整个下载目录。如需 100% 排除全盘失联风险，可只从网盘下载所有 <code className="font-mono">.cryptomator / dir.c9r / dirid.c9r / name.c9s</code> 后点右侧「全量骨架专项核对」。
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    {cloudAuditVerifying ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelCloudAudit()}
+                        className="btn-base btn-secondary border-red-200 text-red-600 hover:bg-red-50"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        终止抽检
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleVerifyCloudSamples(false)}
+                          className="btn-base btn-primary"
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          选择下载文件立即校验
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleVerifyCloudSamples(true)}
+                          className="btn-base btn-secondary"
+                        >
+                          <Archive className="h-3.5 w-3.5" />
+                          全量骨架专项核对
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {cloudAuditVerifying && (
+                  <div className="audit-result-enter mt-3.5 space-y-2 rounded-xl border border-slate-200/80 bg-white/75 p-3">
+                    <div className="flex items-center justify-between text-[11px] text-slate-600">
+                      <span className="inline-flex items-center gap-1.5">
+                        <RefreshCw className="h-3 w-3 animate-spin text-slate-500" />
+                        {cloudAuditProgress && cloudAuditProgress.totalFiles > 0
+                          ? `正在并发校验 SHA-256：${cloudAuditProgress.processedFiles} / ${cloudAuditProgress.totalFiles} 个文件（${formatBytes(cloudAuditProgress.processedBytes)} / ${formatBytes(cloudAuditProgress.totalBytes)}）`
+                          : '正在读取下载文件并计算 SHA-256...'}
+                      </span>
+                      <span className="font-mono font-medium text-slate-800">
+                        {cloudAuditDisplayPct}%
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200/80">
+                      <div
+                        className="accent-progress-fill accent-progress-shimmer h-full rounded-full transition-all duration-300 ease-out"
+                        style={{ width: `${Math.max(8, Math.min(100, cloudAuditDisplayPct))}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {!cloudAuditVerifying && cloudAuditResult && (
+                  <div className="audit-result-enter mt-4 space-y-3 border-t border-slate-900/6 pt-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                      <div className="flex flex-wrap items-center gap-3">
+                        {cloudAuditResult.cancelled && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                            已手动终止
+                          </span>
+                        )}
+                        <span className="font-semibold text-emerald-700">
+                          校验通过 {cloudAuditResult.verifiedCount}
+                        </span>
+                        {cloudAuditResult.corruptedCount > 0 && (
+                          <span className="font-semibold text-red-600">
+                            异常/损坏 {cloudAuditResult.corruptedCount}
+                          </span>
+                        )}
+                        {cloudAuditResult.unmatchedCount > 0 && (
+                          <span className="text-slate-500">
+                            未在最新基准中 {cloudAuditResult.unmatchedCount}
+                          </span>
+                        )}
+                        {cloudAuditResult.mode === 'skeleton_only' &&
+                          cloudAuditResult.skeletonTotalExpected !== null && (
+                            <span className="rounded-full bg-purple-100 px-2 py-0.5 text-[11px] font-medium text-purple-700">
+                              骨架覆盖：{cloudAuditResult.skeletonTotalExpected - cloudAuditResult.skeletonMissingPaths.length} / {cloudAuditResult.skeletonTotalExpected}
+                            </span>
+                          )}
+                      </div>
+                      <span className="text-[11px] text-slate-400">
+                        本次用时 {formatElapsedMs(cloudAuditResult.durationMs)} · 校验{' '}
+                        {formatBytes(cloudAuditResult.totalCheckedBytes)} ·{' '}
+                        {formatDateTime(cloudAuditResult.checkedAt)}
+                      </span>
+                    </div>
+
+                    {cloudAuditResult.mode === 'skeleton_only' &&
+                      cloudAuditResult.skeletonMissingPaths.length > 0 && (
+                        <div className="rounded-xl border border-amber-200 bg-amber-50/75 p-3 text-[11px] text-amber-900">
+                          <div className="font-semibold">
+                            本次下载目录中缺少以下 {cloudAuditResult.skeletonMissingPaths.length} 个关键元数据文件：
+                          </div>
+                          <div className="mt-1.5 max-h-32 overflow-y-auto space-y-0.5 font-mono text-[10px]">
+                            {cloudAuditResult.skeletonMissingPaths.map((p) => (
+                              <div key={p}>• {p}</div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                    {cloudAuditResult.items.length > 0 && (
+                      <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200/80 bg-white/75 divide-y divide-slate-100">
+                        {cloudAuditResult.items.map((it, idx) => (
+                          <div
+                            key={`${it.sourceFileName}-${idx}`}
+                            className="list-row-interactive flex items-center justify-between gap-3 px-3 py-2 text-[11px]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                    it.status === 'verified'
+                                      ? 'bg-emerald-100 text-emerald-700'
+                                      : it.status === 'corrupted'
+                                        ? 'bg-red-100 text-red-700'
+                                        : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {it.status === 'verified'
+                                    ? '完好'
+                                    : it.status === 'corrupted'
+                                      ? '异常'
+                                      : '未匹配'}
+                                </span>
+                                <span className="truncate font-mono text-slate-800">
+                                  {it.sourceFileName}
+                                </span>
+                                {it.isCriticalMeta && (
+                                  <span className="rounded bg-purple-100 px-1 py-0.5 text-[9px] text-purple-700">
+                                    关键元数据
+                                  </span>
+                                )}
+                                {it.matchedPlainName && (
+                                  <span className="text-[10px] text-slate-500">
+                                    ({it.matchedPlainName})
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 text-[10px] text-slate-500">{it.reason}</div>
+                            </div>
+                            <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                              {formatBytes(it.actualSize)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+
+              {/* Coverage Overview Bar (placed below Step 1 & Step 2 as result summary) */}
+              <section className="glass-panel rounded-2xl p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Cloud className="h-4 w-4 text-slate-500" />
+                      <h2 className="text-[14px] font-semibold text-slate-900">
+                        历史累计抽检覆盖率（基准：批次 #{cloudAuditPlan.batchNumber}）
+                      </h2>
+                      <span className="rounded-full bg-slate-500/10 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                        {cloudAuditVerifying ? '抽检运行中...' : '静态统计 · 无运行中任务'}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[12px] text-slate-500">
+                      此处记录历次手动抽检的累计覆盖比例（并非卡住的进度条）；每次完成步骤 1、2 抽检一批文件后会自动向上累加。
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[20px] font-semibold leading-tight text-slate-900">
+                      {cloudAuditPlan.coveragePercent}%
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      已实测 {cloudAuditPlan.verifiedCipherFiles} / {cloudAuditPlan.totalCipherFiles} 个文件
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-200/80">
+                  <div
+                    className={`accent-progress-fill h-full rounded-full transition-all duration-500 ease-out ${
+                      cloudAuditVerifying ? 'accent-progress-shimmer' : ''
+                    }`}
+                    style={{ width: `${Math.min(100, cloudAuditPlan.coveragePercent)}%` }}
+                  />
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                  <span>
+                    关键元数据（钥匙与目录树）：已实测{' '}
+                    <strong className="text-slate-700">
+                      {cloudAuditPlan.verifiedCriticalMeta} / {cloudAuditPlan.totalCriticalMeta}
+                    </strong>{' '}
+                    个
+                  </span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {cloudAuditResult && (
+                      <span>
+                        本次抽检：<strong className="text-slate-700">{formatElapsedMs(cloudAuditResult.durationMs)}</strong>
+                        （{formatBytes(cloudAuditResult.totalCheckedBytes)}）
+                      </span>
+                    )}
+                    <span>
+                      {cloudAuditPlan.lastAuditAt
+                        ? `上次云端抽检：${formatDateTime(cloudAuditPlan.lastAuditAt)}`
+                        : '尚未进行过云端实测抽检'}
+                    </span>
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
         </div>
       )}
 
@@ -546,12 +1255,41 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                   <ShieldCheck className="h-3.5 w-3.5" />
                 )}
                 {verifying
-                  ? '正在逐文件校验 SHA-256...'
+                  ? '正在并发校验 SHA-256...'
                   : verifyTarget === 'local'
                     ? '开始巡检本地密文'
                     : '开始校验外部目录'}
               </button>
             </div>
+
+            {verifying && verifyProgress && verifyProgress.totalFiles > 0 && (
+              <div className="space-y-1.5 rounded-xl border border-slate-200/80 bg-white/70 p-3">
+                <div className="flex items-center justify-between text-[11px] text-slate-600">
+                  <span>
+                    已核对 {verifyProgress.processedFiles} / {verifyProgress.totalFiles} 个文件
+                    （{formatBytes(verifyProgress.processedBytes)} / {formatBytes(verifyProgress.totalBytes)}）
+                  </span>
+                  <span className="font-mono font-medium text-slate-800">
+                    {Math.min(
+                      100,
+                      Math.round((verifyProgress.processedFiles / verifyProgress.totalFiles) * 100)
+                    )}
+                    %
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                  <div
+                    className="accent-progress-fill accent-progress-shimmer h-full rounded-full transition-all duration-150"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round((verifyProgress.processedFiles / verifyProgress.totalFiles) * 100)
+                      )}%`
+                    }}
+                  />
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -590,7 +1328,15 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                 className="rounded-xl bg-emerald-50 p-2.5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md active:translate-y-0 active:scale-[0.992]"
               >
                 <div className="text-lg font-semibold text-emerald-700">{report.okCount}</div>
-                <div className="text-[11px] text-emerald-600">正常</div>
+                <div className="text-[11px] text-emerald-600">
+                  正常
+                  {report.offloadedCount && report.offloadedCount > 0
+                    ? ` (+${report.offloadedCount} 归档)`
+                    : ''}
+                  {report.systemNoiseCount && report.systemNoiseCount > 0
+                    ? ` (+${report.systemNoiseCount} 系统缓存)`
+                    : ''}
+                </div>
               </button>
               <button
                 type="button"
@@ -805,6 +1551,198 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
           </div>
         )}
       </section>
+
+          {/* Cryptomator Topology Sanity Check */}
+          <section className="glass-panel rounded-2xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Activity className="h-4 w-4 text-slate-500" />
+                  <h2 className="text-[14px] font-semibold text-slate-900">
+                    Cryptomator 拓扑结构健康体检
+                  </h2>
+                  <span className="rounded-full bg-slate-500/10 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                    无需快照 · 秒级扫描
+                  </span>
+                </div>
+                <p className="mt-1 text-[12px] text-slate-500">
+                  自动排查网盘同步/手动拖拽产生的冲突副本（如 <code className="font-mono">dir (1).c9r</code>）、0 字节或截断密文、残缺长文件名 <code className="font-mono">.c9s</code> 配对以及缺失的主密钥或 <code className="font-mono">dirid.c9r</code>。
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={topologyChecking || (verifyTarget === 'external' && !stagingDir.trim())}
+                onClick={() => void handleTopologyCheck()}
+                className="btn-base btn-secondary shrink-0"
+              >
+                {topologyChecking ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Activity className="h-3.5 w-3.5" />
+                )}
+                {topologyChecking
+                  ? '正在扫描结构...'
+                  : verifyTarget === 'external' && stagingDir.trim()
+                    ? '体检外部目录结构'
+                    : '体检本地密文结构'}
+              </button>
+            </div>
+
+            {topologyReport && (
+              <div className="mt-4 space-y-3 border-t border-slate-900/6 pt-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                  <div className="flex items-center gap-2">
+                    {topologyReport.status === 'healthy' ? (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                    ) : (
+                      <AlertTriangle
+                        className={`h-4 w-4 ${
+                          topologyReport.status === 'critical' ? 'text-red-600' : 'text-amber-600'
+                        }`}
+                      />
+                    )}
+                    <span className="font-semibold text-slate-900">
+                      {topologyReport.status === 'healthy'
+                        ? '拓扑结构健康，未发现高危异常'
+                        : topologyReport.status === 'critical'
+                          ? `发现 ${topologyReport.criticalCount} 项高危结构异常，${topologyReport.warningCount} 项警告`
+                          : `发现 ${topologyReport.warningCount} 项结构提醒`}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-400">
+                    共扫描 {topologyReport.scannedFiles} 个文件 · 关键元数据 {topologyReport.criticalMetaCount} 个（{formatBytes(topologyReport.criticalMetaBytes)}）
+                  </span>
+                </div>
+
+                {topologyReport.issues.length > 0 && (
+                  <div className="max-h-60 overflow-y-auto rounded-xl border border-slate-200/80 bg-white/70 divide-y divide-slate-100">
+                    {topologyReport.issues.map((iss, idx) => (
+                      <div
+                        key={`${iss.code}-${iss.cipherRelPath}-${idx}`}
+                        className="list-row-interactive flex items-center justify-between gap-3 px-3 py-2 text-[11px]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                iss.severity === 'critical'
+                                  ? 'bg-red-100 text-red-700'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {iss.severity === 'critical' ? '高危' : '警告'}
+                            </span>
+                            <span className="truncate font-mono text-slate-800" title={iss.cipherRelPath}>
+                              {iss.cipherRelPath}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-slate-500">{iss.reason}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await navigator.clipboard.writeText(iss.cipherRelPath);
+                            setCopiedIssuePath(`topo:${iss.cipherRelPath}`);
+                            setTimeout(() => setCopiedIssuePath(null), 1600);
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50"
+                        >
+                          {copiedIssuePath === `topo:${iss.cipherRelPath}` ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-600" />
+                              已复制
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              复制路径
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Vault Skeleton Emergency Backup */}
+          <section className="glass-panel rounded-2xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Archive className="h-4 w-4 text-slate-500" />
+                  <h2 className="text-[14px] font-semibold text-slate-900">
+                    保险库骨架急救包（防全盘失联冷备）
+                  </h2>
+                  <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
+                    零明文 · 仅几 MB
+                  </span>
+                </div>
+                <p className="mt-1 text-[12px] text-slate-500">
+                  仅打包主密钥与全部目录结构元数据（<code className="font-mono">.cryptomator / dir.c9r / dirid.c9r / name.c9s</code>）为 <code className="font-mono">.mvskeleton</code>，不含任何明文。冷备到 U 盘或第二网盘后，即便网盘元数据损坏也能无损恢复整棵目录树。
+                </p>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={skeletonBusy}
+                  onClick={() => void handleExportSkeleton()}
+                  className="btn-base btn-primary"
+                >
+                  {skeletonBusy ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  导出骨架急救包
+                </button>
+                <button
+                  type="button"
+                  disabled={skeletonBusy || (verifyTarget === 'local' && !isLocked)}
+                  onClick={() => void handleRestoreSkeleton()}
+                  className="btn-base btn-secondary"
+                  title={
+                    verifyTarget === 'local' && !isLocked
+                      ? '恢复到当前保险库前请先锁定'
+                      : '仅补齐缺失的元数据文件，绝不覆盖已有文件'
+                  }
+                >
+                  {verifyTarget === 'local' && !isLocked ? (
+                    <Lock className="h-3.5 w-3.5" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" />
+                  )}
+                  {verifyTarget === 'external' && stagingDir.trim()
+                    ? '补齐外部目录骨架'
+                    : '补齐缺失骨架'}
+                </button>
+              </div>
+            </div>
+
+            {skeletonExportResult && (
+              <div className="mt-3 rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-3 py-2 text-[11px] text-emerald-800">
+                最近导出：{skeletonExportResult.fileCount} 个关键元数据（原始 {formatBytes(skeletonExportResult.rawBytes)} → 压缩后 {formatBytes(skeletonExportResult.archiveBytes)}）
+              </div>
+            )}
+
+            {skeletonRestoreResult && (
+              <div className="mt-3 rounded-xl border border-slate-200/80 bg-white/70 px-3 py-2 text-[11px] text-slate-700">
+                骨架来源「{skeletonRestoreResult.archiveVaultName}」：共 {skeletonRestoreResult.totalInArchive} 项，
+                <span className="font-semibold text-emerald-700">
+                  新补齐 {skeletonRestoreResult.restoredCount} 项
+                </span>
+                ，已存在跳过 {skeletonRestoreResult.skippedExistsCount} 项
+                {skeletonRestoreResult.corruptedInArchiveCount > 0 && (
+                  <span className="font-semibold text-red-600">
+                    ，包内校验异常 {skeletonRestoreResult.corruptedInArchiveCount} 项
+                  </span>
+                )}
+                。
+              </div>
+            )}
+          </section>
         </div>
       )}
 
@@ -830,7 +1768,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                     </span>
                   </div>
                   <p className="mt-1 text-[12px] text-slate-500">
-                    随机抽查当前保险库挂载盘（{vault.mountPointPath}）中最多 {spotCheckSampleLimit} 份图片/视频，验证文件是否可正常解码读取。
+                    随机抽查当前保险库挂载盘（{vault.mountPointPath}）中最多 {spotCheckSampleLimit} 份图片/视频，执行<strong>全文件 SHA-256 哈希核对</strong>（强制校验每个 32 KiB 密文分块）与解码可读性验证。
                   </p>
                 </div>
               </div>
@@ -852,16 +1790,33 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
             </div>
 
             {spotResult && (
-              <div className="mt-3 rounded-xl border border-slate-200/80 bg-white/70 p-3 text-[12px]">
-                共发现 {spotResult.totalFound} 个媒体文件，抽查 {spotResult.checkedCount} 个：
-                <span className="font-semibold text-emerald-700"> {spotResult.readableCount} 个可正常读取</span>
-                {spotResult.unreadableCount > 0 && (
-                  <span className="font-semibold text-red-600">
-                    ，{spotResult.unreadableCount} 个无法解码读取
-                  </span>
+              <div className="mt-3 space-y-1.5 rounded-xl border border-slate-200/80 bg-white/70 p-3 text-[12px]">
+                <div>
+                  共发现 {spotResult.totalFound} 个媒体文件，抽查 {spotResult.checkedCount} 个：
+                  <span className="font-semibold text-emerald-700"> {spotResult.readableCount} 个全部通过</span>
+                  {spotResult.hashVerifiedCount > 0 && (
+                    <span className="text-slate-600">
+                      （其中 {spotResult.hashVerifiedCount} 个已完成全内容 SHA-256 校验）
+                    </span>
+                  )}
+                  {spotResult.unreadableCount > 0 && (
+                    <span className="font-semibold text-red-600">
+                      ，{spotResult.unreadableCount} 个异常
+                    </span>
+                  )}
+                </div>
+                {spotResult.hashMismatchPaths.length > 0 && (
+                  <div className="text-[11px] text-amber-800">
+                    <span className="font-medium">全内容 SHA-256 不一致或解密读取失败：</span>
+                    <ul className="mt-1 space-y-0.5 font-mono text-red-700">
+                      {spotResult.hashMismatchPaths.map((p) => (
+                        <li key={`hash-${p}`}>• {p}</li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
                 {spotResult.unreadablePaths.length > 0 && (
-                  <ul className="mt-2 space-y-1 font-mono text-[11px] text-red-700">
+                  <ul className="mt-1 space-y-1 font-mono text-[11px] text-red-700">
                     {spotResult.unreadablePaths.map((p) => (
                       <li key={p}>• {p}</li>
                     ))}
@@ -963,6 +1918,63 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
           </div>
         </section>
       )}
+
+      {/* ==================== UNIFIED SCENARIO & METHOD GUIDE FOR ACTIVE MODE ==================== */}
+      <section className="glass-panel rounded-2xl px-5 py-4">
+        <button
+          type="button"
+          onClick={() => setShowModeScenarios((prev) => !prev)}
+          className="flex w-full items-center justify-between gap-3 text-left"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900/[0.06] text-slate-600">
+              <BookOpen className="h-3.5 w-3.5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[13px] font-semibold text-slate-900">
+                  适用场景与操作方法
+                </span>
+                <span className="rounded-full bg-slate-900/[0.06] px-2 py-0.5 text-[10.5px] font-medium text-slate-600">
+                  {MODE_SCENARIOS[activeTab].items.length} 个典型场景
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11.5px] text-slate-500">
+                {MODE_SCENARIOS[activeTab].subtitle}
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-slate-500">
+            {showModeScenarios ? '收起' : '展开查看'}
+            {showModeScenarios ? (
+              <ChevronUp className="h-4 w-4" />
+            ) : (
+              <ChevronDown className="h-4 w-4" />
+            )}
+          </span>
+        </button>
+
+        {showModeScenarios && (
+          <div className="mt-3.5 grid grid-cols-1 gap-3 border-t border-slate-900/6 pt-3.5 md:grid-cols-2">
+            {MODE_SCENARIOS[activeTab].items.map((sc, idx) => (
+              <div
+                key={sc.title}
+                className="rounded-xl border border-slate-900/6 bg-white/55 p-3.5"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-slate-900/[0.07] font-mono text-[10.5px] font-semibold text-slate-700">
+                    0{idx + 1}
+                  </span>
+                  <div className="text-[12px] font-semibold text-slate-900">{sc.title}</div>
+                </div>
+                <p className="mt-2 text-[11.5px] leading-relaxed text-slate-600">
+                  {renderHighlightedGuideText(sc.method)}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       <ConfirmDialog
         open={confirmDialog === 'rebuild'}

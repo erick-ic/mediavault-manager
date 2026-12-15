@@ -4,6 +4,8 @@ export type MediaType = 'photo' | 'video';
 
 export type MediaLifecycleState = 'active' | 'missing' | 'deleted';
 
+export type MediaStorageTier = 'local' | 'cloud_archived';
+
 export type MediaBackupState = 'unbacked_up' | 'in_batch' | 'backed_up_confirmed';
 
 export interface VaultRecord {
@@ -71,6 +73,149 @@ export interface OnDemandDownloadGuide {
   copyableText: string;
 }
 
+export interface BatchDownloadGuideItem {
+  mediaId: string;
+  mediaFileName: string;
+  storageTier: MediaStorageTier;
+  lifecycleState: MediaLifecycleState;
+  targetCipherPath: string;
+  targetCipherSize: number;
+  cipherSha256: string | null;
+  confidence: CipherMatchConfidence;
+}
+
+export interface BatchOnDemandDownloadGuide {
+  totalRequested: number;
+  resolvableCount: number;
+  unresolvableCount: number;
+  totalCipherBytes: number;
+  items: BatchDownloadGuideItem[];
+  requiredMetaPaths: string[];
+  copyableText: string;
+}
+
+export type OffloadSkipReason =
+  | 'already_archived'
+  | 'not_active'
+  | 'not_backed_up'
+  | 'missing_mapping'
+  | 'ambiguous_mapping'
+  | 'critical_meta'
+  | 'not_in_confirmed_snapshot'
+  | 'local_cipher_missing'
+  | 'size_mismatch'
+  | 'hash_mismatch';
+
+export interface OffloadPreviewItem {
+  mediaId: string;
+  fileName: string;
+  fileSize: number;
+  cipherRelPath: string | null;
+  cipherFileSize: number | null;
+  eligible: boolean;
+  skipReason?: OffloadSkipReason;
+  skipMessage?: string;
+}
+
+export interface OffloadPreviewResult {
+  vaultId: string;
+  isLocked: boolean;
+  hasPendingBatch: boolean;
+  pendingBatchNumber: number | null;
+  eligibleCount: number;
+  reclaimableBytes: number;
+  skippedCount: number;
+  items: OffloadPreviewItem[];
+}
+
+export type OffloadQueueAction = 'offload' | 'delete';
+
+export interface OffloadQueueItem {
+  mediaId: string;
+  action: OffloadQueueAction;
+  queuedAt: string;
+  fileName: string | null;
+  relativePath: string | null;
+  mediaType: MediaType;
+  mimeExt: string;
+  fileSize: number;
+  hasThumbnail: boolean;
+  cipherRelPath: string | null;
+  cipherFileSize: number | null;
+  eligible: boolean;
+  skipReason?: OffloadSkipReason;
+  skipMessage?: string;
+}
+
+export interface OffloadQueueDetail {
+  vaultId: string;
+  isLocked: boolean;
+  plainHiddenBecauseLocked: boolean;
+  hasPendingBatch: boolean;
+  pendingBatchNumber: number | null;
+  totalQueuedCount: number;
+  offloadQueuedCount: number;
+  deleteQueuedCount: number;
+  eligibleCount: number;
+  reclaimableBytes: number;
+  skippedCount: number;
+  items: OffloadQueueItem[];
+}
+
+export interface OffloadQueueRevealResult {
+  granted: boolean;
+  touchIdUnavailable?: boolean;
+  reason?: string;
+}
+
+export interface OffloadExecuteResult {
+  offloadedIds: string[];
+  deletedIds?: string[];
+  reclaimedBytes: number;
+  deletedBytes?: number;
+  pendingCloudDeleteCipherCount?: number;
+  skipped: Array<{ mediaId: string; fileName: string; reason: string }>;
+  retainedManifestPath: string | null;
+}
+
+export interface PermanentDeleteCloudResult {
+  deletedIds: string[];
+  failedIds: string[];
+  pendingCloudDeleteCipherCount: number;
+  retainedManifestPath: string | null;
+}
+
+export interface RetainedManifestEntry {
+  mediaId: string;
+  cipherRelPath: string | null;
+  cipherFileSize: number | null;
+  cipherSha256: string | null;
+  contentSha256: string | null;
+  fileSize: number;
+  mediaType: MediaType;
+  storageTier: MediaStorageTier;
+  lifecycleState: Exclude<MediaLifecycleState, 'deleted'>;
+  backupState: MediaBackupState;
+  offloadedAt: string | null;
+}
+
+export interface RetainedManifestSummary {
+  vaultId: string;
+  vaultName: string;
+  updatedAt: string;
+  manifestFilePath: string;
+  totalRetainedCount: number;
+  totalRetainedBytes: number;
+  localActiveCount: number;
+  localActiveBytes: number;
+  cloudArchivedCount: number;
+  cloudArchivedBytes: number;
+  missingCount: number;
+  missingBytes: number;
+  excludedDeletedCount: number;
+  latestConfirmedBatchNumber: number | null;
+}
+
 export interface MediaItem {
   id: string;
   vaultId: string;
@@ -89,6 +234,8 @@ export interface MediaItem {
   firstSeenAt: string;
   isFavorite: boolean;
   lifecycleState: MediaLifecycleState;
+  storageTier: MediaStorageTier;
+  offloadedAt: string | null;
   backupState: MediaBackupState;
   lastBatchId: string | null;
   lastBatchNumber: number | null;
@@ -104,6 +251,7 @@ export type MediaFilterCategory =
   | 'favorites'
   | 'recent'
   | 'unbacked_up'
+  | 'cloud_archived'
   | 'missing';
 
 export type MediaSortBy = 'modifiedAt' | 'createdAt' | 'fileSize' | 'fileName' | 'format';
@@ -142,6 +290,11 @@ export interface VaultStats {
   photoCount: number;
   videoCount: number;
   totalBytes: number;
+  localActiveCount: number;
+  localActiveBytes: number;
+  cloudArchivedCount: number;
+  cloudArchivedBytes: number;
+  offloadQueueCount: number;
   unbackedUpCount: number;
   unbackedUpBytes: number;
   inBatchCount: number;
@@ -186,11 +339,21 @@ export interface BatchCipherDiffItem {
   matchedConfidence?: CipherMatchConfidence | null;
 }
 
+export interface SnapshotFolderSummary {
+  totalFiles: number;
+  totalBytes: number;
+  folderCount: number;
+  dFolderFiles: number;
+  dFolderFolders: number;
+  nonDFiles: Array<{ cipherRelPath: string; fileSize: number }>;
+}
+
 export interface ChangeBatchDetail {
   batch: ChangeBatchSummary;
   cipherDiffs: BatchCipherDiffItem[];
   linkedMedia: MediaItem[];
   linkedMediaHiddenBecauseLocked: boolean;
+  snapshotSummary?: SnapshotFolderSummary;
 }
 
 export interface CreateChangeBatchResult {
@@ -239,6 +402,8 @@ export interface VerificationReport {
   mode: VerificationMode;
   overallStatus: 'ok' | 'issues_found';
   okCount: number;
+  offloadedCount?: number;
+  systemNoiseCount?: number;
   missingCount: number;
   corruptedCount: number;
   extraCount: number;
@@ -255,6 +420,8 @@ export interface VerificationHistoryRecord {
   mode: VerificationMode;
   overallStatus: 'ok' | 'issues_found';
   okCount: number;
+  offloadedCount?: number;
+  systemNoiseCount?: number;
   missingCount: number;
   corruptedCount: number;
   extraCount: number;
@@ -267,6 +434,125 @@ export interface SpotCheckResult {
   readableCount: number;
   unreadableCount: number;
   unreadablePaths: string[];
+  hashVerifiedCount: number;
+  hashMismatchPaths: string[];
+}
+
+export interface VerificationProgress {
+  vaultId: string;
+  mode: VerificationMode;
+  processedFiles: number;
+  totalFiles: number;
+  processedBytes: number;
+  totalBytes: number;
+}
+
+export type TopologyIssueSeverity = 'critical' | 'warning';
+
+export type TopologyIssueCode =
+  | 'missing_vault_config'
+  | 'conflict_copy'
+  | 'truncated_cipher'
+  | 'orphan_long_name'
+  | 'missing_dirid';
+
+export interface VaultTopologyIssue {
+  code: TopologyIssueCode;
+  severity: TopologyIssueSeverity;
+  cipherRelPath: string;
+  reason: string;
+}
+
+export interface VaultTopologyReport {
+  targetDir: string;
+  scannedFiles: number;
+  criticalMetaCount: number;
+  criticalMetaBytes: number;
+  status: 'healthy' | 'warnings' | 'critical';
+  criticalCount: number;
+  warningCount: number;
+  issues: VaultTopologyIssue[];
+  checkedAt: string;
+}
+
+export interface SkeletonExportResult {
+  filePath: string;
+  fileCount: number;
+  rawBytes: number;
+  archiveBytes: number;
+  createdAt: string;
+}
+
+export interface SkeletonRestoreResult {
+  archiveVaultName: string;
+  archiveCreatedAt: string;
+  totalInArchive: number;
+  restoredCount: number;
+  skippedExistsCount: number;
+  overwrittenCount: number;
+  corruptedInArchiveCount: number;
+  targetDir: string;
+}
+
+export interface CloudAuditTargetItem {
+  cipherRelPath: string;
+  fileName: string;
+  fileSize: number;
+  isCriticalMeta: boolean;
+  lastVerifiedAt: string | null;
+  verifyCount: number;
+  matchedPlainName: string | null;
+  reasonTag: 'critical_meta' | 'newest_batch' | 'never_verified' | 'oldest_verified';
+}
+
+export interface CloudAuditPlan {
+  hasSnapshot: boolean;
+  snapshotId: string | null;
+  batchNumber: number | null;
+  totalCipherFiles: number;
+  verifiedCipherFiles: number;
+  coveragePercent: number;
+  totalCriticalMeta: number;
+  verifiedCriticalMeta: number;
+  lastAuditAt: string | null;
+  targets: CloudAuditTargetItem[];
+}
+
+export type CloudAuditCheckStatus = 'verified' | 'corrupted' | 'unmatched';
+
+export interface CloudAuditCheckItem {
+  sourceFileName: string;
+  matchedCipherRelPath: string | null;
+  matchedPlainName: string | null;
+  isCriticalMeta: boolean;
+  status: CloudAuditCheckStatus;
+  expectedSize: number | null;
+  actualSize: number;
+  reason: string;
+}
+
+export interface CloudAuditProgress {
+  vaultId: string;
+  processedFiles: number;
+  totalFiles: number;
+  processedBytes: number;
+  totalBytes: number;
+}
+
+export interface CloudAuditVerifyResult {
+  mode: 'samples' | 'skeleton_only';
+  batchNumber: number;
+  verifiedCount: number;
+  corruptedCount: number;
+  unmatchedCount: number;
+  totalCheckedBytes: number;
+  durationMs: number;
+  cancelled: boolean;
+  skeletonTotalExpected: number | null;
+  skeletonMissingPaths: string[];
+  items: CloudAuditCheckItem[];
+  updatedCoveragePercent: number;
+  checkedAt: string;
 }
 
 export type AutoPlaceItemStatus = 'placed' | 'already_exists' | 'unmatched' | 'corrupted';
@@ -419,7 +705,26 @@ export interface MediaVaultAPI {
     snapshotId: string,
     stagingDir: string
   ) => Promise<VerificationReport>;
-  spotCheckRestoredMedia: (unlockedDir: string, sampleLimit?: number) => Promise<SpotCheckResult>;
+  onVerificationProgress: (callback: (progress: VerificationProgress) => void) => () => void;
+  inspectVaultTopology: (vaultId: string, customDir?: string) => Promise<VaultTopologyReport>;
+  exportVaultSkeleton: (vaultId: string) => Promise<SkeletonExportResult | null>;
+  restoreVaultSkeleton: (
+    vaultId: string,
+    options?: { targetDir?: string; overwriteExisting?: boolean }
+  ) => Promise<SkeletonRestoreResult | null>;
+  getCloudAuditPlan: (vaultId: string, sampleCount?: number) => Promise<CloudAuditPlan>;
+  verifyCloudAuditDownloads: (
+    vaultId: string,
+    sourcePaths: string[],
+    options?: { skeletonOnly?: boolean }
+  ) => Promise<CloudAuditVerifyResult>;
+  cancelCloudAudit: (vaultId: string) => Promise<boolean>;
+  onCloudAuditProgress: (callback: (progress: CloudAuditProgress) => void) => () => void;
+  spotCheckRestoredMedia: (
+    vaultId: string,
+    unlockedDir: string,
+    sampleLimit?: number
+  ) => Promise<SpotCheckResult>;
   listVerificationHistory: (vaultId: string) => Promise<VerificationHistoryRecord[]>;
   autoPlaceDownloadedCiphers: (
     vaultId: string,
@@ -434,6 +739,32 @@ export interface MediaVaultAPI {
     vaultId: string,
     mediaId: string
   ) => Promise<OnDemandDownloadGuide | null>;
+  getBatchOnDemandDownloadGuide: (
+    vaultId: string,
+    mediaIds?: string[]
+  ) => Promise<BatchOnDemandDownloadGuide>;
+
+  // Cloud Archive (Offload) Queue, Permanent Cloud Delete & Authoritative Retained Manifest
+  getOffloadQueueActions: (vaultId: string) => Promise<Record<string, OffloadQueueAction>>;
+  getOffloadQueueDetail: (vaultId: string) => Promise<OffloadQueueDetail>;
+  addToOffloadQueue: (
+    vaultId: string,
+    mediaIds: string[],
+    action?: OffloadQueueAction
+  ) => Promise<number>;
+  removeFromOffloadQueue: (vaultId: string, mediaIds: string[]) => Promise<number>;
+  clearOffloadQueue: (vaultId: string) => Promise<number>;
+  executeOffloadQueue: (vaultId: string) => Promise<OffloadExecuteResult>;
+  requestOffloadQueueReveal: (vaultId: string) => Promise<OffloadQueueRevealResult>;
+  revokeOffloadQueueReveal: (vaultId: string) => Promise<void>;
+  previewOffloadMedia: (vaultId: string, mediaIds: string[]) => Promise<OffloadPreviewResult>;
+  offloadMediaToCloud: (vaultId: string, mediaIds: string[]) => Promise<OffloadExecuteResult>;
+  permanentlyDeleteCloudOrMissingMedia: (
+    vaultId: string,
+    mediaIds: string[]
+  ) => Promise<PermanentDeleteCloudResult>;
+  getRetainedManifestSummary: (vaultId: string) => Promise<RetainedManifestSummary>;
+  exportRetainedManifest: (vaultId: string) => Promise<string | null>;
 
   // App Settings & Maintenance
   getSettings: () => Promise<AppSettings>;

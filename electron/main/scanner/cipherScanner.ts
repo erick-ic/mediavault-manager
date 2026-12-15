@@ -10,6 +10,7 @@ import { safeLog } from '../security/logger';
 import type { VaultDatabase } from '../storage/database';
 import { inspectVaultStatus } from '../vault/vaultManager';
 import { matchAndSaveCipherMappings } from './cipherMatcher';
+import { isCriticalCipherMeta } from './cipherMeta';
 import { shouldIgnoreEntry } from './mediaProcessor';
 
 interface ScannedCipherFile {
@@ -18,20 +19,6 @@ interface ScannedCipherFile {
   fileSize: number;
   mtimeMs: number;
   isCriticalMeta: boolean;
-}
-
-const CRITICAL_META_NAMES = new Set([
-  'vault.cryptomator',
-  'masterkey.cryptomator',
-  'dir.c9r',
-  'dirid.c9r'
-]);
-
-function isCriticalCipherMeta(relPath: string): boolean {
-  const base = path.posix.basename(relPath);
-  if (CRITICAL_META_NAMES.has(base)) return true;
-  if (base.endsWith('.cryptomator')) return true;
-  return false;
 }
 
 export async function generateCipherChangeBatch(
@@ -60,7 +47,8 @@ export async function generateCipherChangeBatch(
   }
 
   const discovered: ScannedCipherFile[] = [];
-  await walkCipherDir(vault.cipherRootPath, vault.cipherRootPath, discovered);
+  const folderCounter = { total: 0, insideD: 0 };
+  await walkCipherDir(vault.cipherRootPath, vault.cipherRootPath, discovered, folderCounter);
 
   const baseSnap = db.getLatestConfirmedSnapshot(vaultId);
   const baseMap = baseSnap ? db.getSnapshotEntriesMap(baseSnap.id) : new Map();
@@ -110,7 +98,12 @@ export async function generateCipherChangeBatch(
     Array.from({ length: Math.min(concurrency, Math.max(1, discovered.length)) }, () => worker())
   );
 
-  // Compute cipher diffs relative to last confirmed baseline
+  // Compute cipher diffs relative to last confirmed baseline.
+  // Intentionally cloud-archived (.c9r in offloaded_ciphers) files are NOT treated as deleted:
+  // their baseline entries are carried forward into the new cloud snapshot so cloud truth stays intact.
+  const offloadedMap = db.getOffloadedCiphersMap(vaultId);
+  const restoredFromOffload: string[] = [];
+
   const diffs: Array<{
     cipherRelPath: string;
     diffType: CipherDiffType;
@@ -122,6 +115,9 @@ export async function generateCipherChangeBatch(
   const currentPathSet = new Set<string>();
   for (const e of entries) {
     currentPathSet.add(e.cipherRelPath);
+    if (offloadedMap.has(e.cipherRelPath)) {
+      restoredFromOffload.push(e.cipherRelPath);
+    }
     const prev = baseMap.get(e.cipherRelPath);
     if (!prev) {
       diffs.push({
@@ -142,15 +138,31 @@ export async function generateCipherChangeBatch(
     }
   }
 
+  if (restoredFromOffload.length > 0) {
+    db.restoreOffloadedByCipherPaths(vaultId, restoredFromOffload);
+  }
+
+  // Carry forward offloaded entries into the snapshot entries list while emitting real deletes
+  const snapshotEntries = [...entries];
   for (const [relPath, prev] of baseMap.entries()) {
     if (!currentPathSet.has(relPath)) {
-      diffs.push({
-        cipherRelPath: relPath,
-        diffType: 'deleted',
-        fileSize: prev.fileSize,
-        cipherSha256: prev.cipherSha256,
-        isCriticalMeta: prev.isCriticalMeta
-      });
+      if (offloadedMap.has(relPath)) {
+        snapshotEntries.push({
+          cipherRelPath: relPath,
+          fileSize: prev.fileSize,
+          mtimeMs: prev.mtimeMs,
+          cipherSha256: prev.cipherSha256,
+          isCriticalMeta: prev.isCriticalMeta
+        });
+      } else {
+        diffs.push({
+          cipherRelPath: relPath,
+          diffType: 'deleted',
+          fileSize: prev.fileSize,
+          cipherSha256: prev.cipherSha256,
+          isCriticalMeta: prev.isCriticalMeta
+        });
+      }
     }
   }
 
@@ -172,9 +184,9 @@ export async function generateCipherChangeBatch(
     .find((b) => b.status === 'pending_upload');
   if (existingPending) {
     const pendingMap = db.getSnapshotEntriesMap(existingPending.targetSnapshotId);
-    let identicalToPending = pendingMap.size === entries.length;
+    let identicalToPending = pendingMap.size === snapshotEntries.length;
     if (identicalToPending) {
-      for (const e of entries) {
+      for (const e of snapshotEntries) {
         const p = pendingMap.get(e.cipherRelPath);
         if (!p || p.fileSize !== e.fileSize || p.cipherSha256 !== e.cipherSha256) {
           identicalToPending = false;
@@ -203,6 +215,19 @@ export async function generateCipherChangeBatch(
   }
 
   const unbackedMediaIds = db.getUnbackedActiveMediaIds(vaultId);
+  const noiseCipherSet = db.getSystemNoiseCipherSet(vaultId);
+
+  if (
+    diffs.length > 0 &&
+    unbackedMediaIds.length === 0 &&
+    diffs.every((d) => !d.isCriticalMeta && noiseCipherSet.has(d.cipherRelPath))
+  ) {
+    return {
+      batch: null,
+      noChanges: true,
+      message: `仅检测到 ${diffs.length} 个 macOS 系统缓存文件（如 .DS_Store）发生变动，无实际媒体或关键目录骨架变化，已自动忽略，无需创建上传批次。`
+    };
+  }
 
   if (diffs.length === 0) {
     if (baseSnap && unbackedMediaIds.length > 0) {
@@ -223,9 +248,11 @@ export async function generateCipherChangeBatch(
   const batch = db.createCipherChangeBatch({
     vaultId,
     baseSnapshotId: baseSnap?.id ?? null,
-    entries,
+    entries: snapshotEntries,
     diffs,
-    linkedMediaIds: unbackedMediaIds
+    linkedMediaIds: unbackedMediaIds,
+    totalFolders: folderCounter.total,
+    dFolders: folderCounter.insideD
   });
 
   safeLog.info('CipherScanner', 'Generated cipher change batch', {
@@ -278,7 +305,8 @@ export function formatCipherManifestMarkdown(detail: ChangeBatchDetail): string 
 async function walkCipherDir(
   rootDir: string,
   currentDir: string,
-  out: ScannedCipherFile[]
+  out: ScannedCipherFile[],
+  folderCounter: { total: number; insideD: number }
 ): Promise<void> {
   let entries;
   try {
@@ -291,7 +319,12 @@ async function walkCipherDir(
     if (shouldIgnoreEntry(entry.name)) continue;
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      await walkCipherDir(rootDir, fullPath, out);
+      folderCounter.total += 1;
+      const relDir = path.relative(rootDir, fullPath).split(path.sep).join('/');
+      if (relDir.startsWith('d/')) {
+        folderCounter.insideD += 1;
+      }
+      await walkCipherDir(rootDir, fullPath, out, folderCounter);
     } else if (entry.isFile()) {
       try {
         const stat = await fs.stat(fullPath);

@@ -31,8 +31,8 @@ export async function autoPlaceDownloadedCipherFiles(
   if (!vault) throw new Error('保险库不存在');
 
   const status = inspectVaultStatus(vault);
-  if (status.lockState === 'unlocked') {
-    throw new Error('安全限制：为防止缓存冲突，请先在 Cryptomator 中锁定保险库后再执行密文自动归位');
+  if (status.lockState !== 'locked') {
+    throw new Error('安全限制：只有在保险库处于锁定（静止态）时才允许执行密文自动归位');
   }
   if (!status.cipherRootExists) {
     throw new Error('本地密文目录不存在，请检查保险库路径配置');
@@ -77,6 +77,7 @@ export async function autoPlaceDownloadedCipherFiles(
 
   const cipherRoot = path.resolve(vault.cipherRootPath);
   const items: AutoPlaceItemResult[] = [];
+  const restoredRelPaths: string[] = [];
   let placedCount = 0;
   let skippedExistsCount = 0;
   let unmatchedCount = 0;
@@ -140,6 +141,7 @@ export async function autoPlaceDownloadedCipherFiles(
 
     if (fs.existsSync(targetFullPath)) {
       skippedExistsCount += 1;
+      restoredRelPaths.push(matched.cipherRelPath);
       items.push({
         sourceFileName: fileName,
         targetCipherRelPath: matched.cipherRelPath,
@@ -152,12 +154,17 @@ export async function autoPlaceDownloadedCipherFiles(
     fs.mkdirSync(path.dirname(targetFullPath), { recursive: true });
     fs.copyFileSync(srcPath, targetFullPath);
     placedCount += 1;
+    restoredRelPaths.push(matched.cipherRelPath);
     items.push({
       sourceFileName: fileName,
       targetCipherRelPath: matched.cipherRelPath,
       status: 'placed',
       reason: 'SHA-256 校验通过，已精准归位至原目录'
     });
+  }
+
+  if (restoredRelPaths.length > 0) {
+    db.restoreOffloadedByCipherPaths(vaultId, restoredRelPaths);
   }
 
   safeLog.info('CipherPlacer', 'Completed auto-placing downloaded cipher files', {

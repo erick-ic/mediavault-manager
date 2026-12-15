@@ -17,6 +17,10 @@ import type {
   MediaItem,
   MediaQueryOptions,
   MediaQueryResult,
+  MediaStorageTier,
+  OffloadQueueAction,
+  RetainedManifestEntry,
+  SnapshotFolderSummary,
   TagRecord,
   UpdateVaultInput,
   VaultRecord,
@@ -25,6 +29,7 @@ import type {
   VerificationMode
 } from '../../../shared/types';
 import { safeLog } from '../security/logger';
+import { shouldIgnoreEntry } from '../scanner/mediaProcessor';
 
 export interface UpsertMediaInput {
   id?: string;
@@ -217,12 +222,85 @@ export class VaultDatabase {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS cipher_cloud_audits (
+        vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+        cipher_rel_path TEXT NOT NULL,
+        last_verified_sha256 TEXT NOT NULL,
+        last_verified_at TEXT NOT NULL,
+        verify_count INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (vault_id, cipher_rel_path)
+      );
+
+      CREATE TABLE IF NOT EXISTS offloaded_ciphers (
+        vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+        cipher_rel_path TEXT NOT NULL,
+        media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+        file_size INTEGER NOT NULL,
+        cipher_sha256 TEXT,
+        offloaded_at TEXT NOT NULL,
+        PRIMARY KEY (vault_id, cipher_rel_path)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_offloaded_vault_media
+        ON offloaded_ciphers(vault_id, media_id);
+
+      CREATE TABLE IF NOT EXISTS offload_queue (
+        vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+        media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+        action TEXT NOT NULL DEFAULT 'offload',
+        queued_at TEXT NOT NULL,
+        PRIMARY KEY (vault_id, media_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_offload_queue_vault_time
+        ON offload_queue(vault_id, queued_at DESC);
+
+      CREATE TABLE IF NOT EXISTS system_noise_ciphers (
+        vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+        cipher_rel_path TEXT NOT NULL,
+        noise_kind TEXT NOT NULL DEFAULT 'ds_store',
+        detected_at TEXT NOT NULL,
+        PRIMARY KEY (vault_id, cipher_rel_path)
+      );
     `);
+
+    const queueCols = this.db
+      .prepare(`PRAGMA table_info(offload_queue)`)
+      .all() as Array<{ name: string }>;
+    if (!queueCols.some((c) => c.name === 'action')) {
+      this.db.exec(`ALTER TABLE offload_queue ADD COLUMN action TEXT NOT NULL DEFAULT 'offload'`);
+    }
 
     // Idempotent column migration for existing M1/M2 databases
     const cols = this.db.prepare(`PRAGMA table_info(media_items)`).all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'last_batch_id')) {
       this.db.exec(`ALTER TABLE media_items ADD COLUMN last_batch_id TEXT`);
+    }
+    if (!cols.some((c) => c.name === 'storage_tier')) {
+      this.db.exec(
+        `ALTER TABLE media_items ADD COLUMN storage_tier TEXT NOT NULL DEFAULT 'local'`
+      );
+    }
+    if (!cols.some((c) => c.name === 'offloaded_at')) {
+      this.db.exec(`ALTER TABLE media_items ADD COLUMN offloaded_at TEXT`);
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_media_vault_tier ON media_items(vault_id, storage_tier)`
+    );
+
+    const snapCols = this.db
+      .prepare(`PRAGMA table_info(cipher_snapshots)`)
+      .all() as Array<{ name: string }>;
+    if (!snapCols.some((c) => c.name === 'total_folders')) {
+      this.db.exec(
+        `ALTER TABLE cipher_snapshots ADD COLUMN total_folders INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+    if (!snapCols.some((c) => c.name === 'd_folders')) {
+      this.db.exec(
+        `ALTER TABLE cipher_snapshots ADD COLUMN d_folders INTEGER NOT NULL DEFAULT 0`
+      );
     }
 
     const vaultCols = this.db.prepare(`PRAGMA table_info(vaults)`).all() as Array<{ name: string }>;
@@ -341,12 +419,13 @@ export class VaultDatabase {
       mtimeMs: number;
       contentSha256: string | null;
       lifecycleState: string;
+      storageTier: MediaStorageTier;
       hasThumbnail: boolean;
     }
   > {
     const rows = this.db
       .prepare(
-        `SELECT id, relative_path, file_size, mtime_ms, content_sha256, lifecycle_state, has_thumbnail
+        `SELECT id, relative_path, file_size, mtime_ms, content_sha256, lifecycle_state, storage_tier, has_thumbnail
          FROM media_items WHERE vault_id = ?`
       )
       .all(vaultId) as Array<Record<string, unknown>>;
@@ -360,6 +439,7 @@ export class VaultDatabase {
         mtimeMs: number;
         contentSha256: string | null;
         lifecycleState: string;
+        storageTier: MediaStorageTier;
         hasThumbnail: boolean;
       }
     >();
@@ -371,6 +451,8 @@ export class VaultDatabase {
         mtimeMs: Number(r.mtime_ms),
         contentSha256: r.content_sha256 ? String(r.content_sha256) : null,
         lifecycleState: String(r.lifecycle_state),
+        storageTier:
+          String(r.storage_tier ?? 'local') === 'cloud_archived' ? 'cloud_archived' : 'local',
         hasThumbnail: Boolean(r.has_thumbnail)
       });
     }
@@ -396,6 +478,7 @@ export class VaultDatabase {
       SET file_name = ?, media_type = ?, mime_ext = ?, file_size = ?, mtime_ms = ?,
           content_sha256 = ?, width = ?, height = ?, duration_sec = ?,
           created_at = ?, modified_at = ?, lifecycle_state = 'active',
+          storage_tier = 'local', offloaded_at = NULL,
           backup_state = CASE
             WHEN content_sha256 IS NOT NULL AND content_sha256 = ? AND file_size = ? THEN backup_state
             ELSE 'unbacked_up'
@@ -403,6 +486,7 @@ export class VaultDatabase {
           has_thumbnail = ?
       WHERE id = ?
     `);
+    const delOffloadStmt = this.db.prepare(`DELETE FROM offloaded_ciphers WHERE media_id = ?`);
     const eventStmt = this.db.prepare(`
       INSERT INTO media_events (id, vault_id, media_id, event_type, old_path, new_path, occurred_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -429,6 +513,7 @@ export class VaultDatabase {
             item.hasThumbnail ? 1 : 0,
             existing.id
           );
+          delOffloadStmt.run(existing.id);
           eventStmt.run(
             crypto.randomUUID(),
             item.vaultId,
@@ -481,7 +566,8 @@ export class VaultDatabase {
     if (missingPaths.length === 0) return 0;
     const now = new Date().toISOString();
     const findStmt = this.db.prepare(
-      `SELECT id FROM media_items WHERE vault_id = ? AND relative_path = ? AND lifecycle_state = 'active'`
+      `SELECT id FROM media_items
+       WHERE vault_id = ? AND relative_path = ? AND lifecycle_state = 'active' AND storage_tier = 'local'`
     );
     const updateStmt = this.db.prepare(
       `UPDATE media_items SET lifecycle_state = 'missing' WHERE id = ?`
@@ -508,9 +594,15 @@ export class VaultDatabase {
 
   restoreActiveState(mediaIds: string[]): void {
     if (mediaIds.length === 0) return;
-    const stmt = this.db.prepare(`UPDATE media_items SET lifecycle_state = 'active' WHERE id = ?`);
+    const stmt = this.db.prepare(
+      `UPDATE media_items SET lifecycle_state = 'active', storage_tier = 'local', offloaded_at = NULL WHERE id = ?`
+    );
+    const delOffloadStmt = this.db.prepare(`DELETE FROM offloaded_ciphers WHERE media_id = ?`);
     const tx = this.db.transaction((ids: string[]) => {
-      for (const id of ids) stmt.run(id);
+      for (const id of ids) {
+        stmt.run(id);
+        delOffloadStmt.run(id);
+      }
     });
     tx(mediaIds);
   }
@@ -564,7 +656,15 @@ export class VaultDatabase {
       `SELECT id, relative_path FROM media_items WHERE id = ? AND vault_id = ?`
     );
     const updateStmt = this.db.prepare(
-      `UPDATE media_items SET lifecycle_state = 'deleted', has_thumbnail = 0 WHERE id = ? AND vault_id = ?`
+      `UPDATE media_items
+       SET lifecycle_state = 'deleted', storage_tier = 'local', offloaded_at = NULL, has_thumbnail = 0
+       WHERE id = ? AND vault_id = ?`
+    );
+    const delOffloadStmt = this.db.prepare(
+      `DELETE FROM offloaded_ciphers WHERE vault_id = ? AND media_id = ?`
+    );
+    const delQueueStmt = this.db.prepare(
+      `DELETE FROM offload_queue WHERE vault_id = ? AND media_id = ?`
     );
     const eventStmt = this.db.prepare(`
       INSERT INTO media_events (id, vault_id, media_id, event_type, old_path, new_path, occurred_at)
@@ -575,6 +675,8 @@ export class VaultDatabase {
         const row = findStmt.get(id, vaultId) as { id: string; relative_path: string } | undefined;
         if (row) {
           updateStmt.run(id, vaultId);
+          delOffloadStmt.run(vaultId, id);
+          delQueueStmt.run(vaultId, id);
           eventStmt.run(crypto.randomUUID(), vaultId, id, row.relative_path, now);
         }
       }
@@ -809,6 +911,8 @@ export class VaultDatabase {
     const category = options.category ?? 'all';
     if (category === 'missing') {
       conditions.push(`m.lifecycle_state = 'missing'`);
+    } else if (category === 'cloud_archived') {
+      conditions.push(`m.lifecycle_state = 'active' AND m.storage_tier = 'cloud_archived'`);
     } else {
       conditions.push(`m.lifecycle_state = 'active'`);
       if (category === 'photos') {
@@ -889,6 +993,10 @@ export class VaultDatabase {
           COUNT(CASE WHEN lifecycle_state = 'active' AND media_type = 'photo' THEN 1 END) AS photo_count,
           COUNT(CASE WHEN lifecycle_state = 'active' AND media_type = 'video' THEN 1 END) AS video_count,
           COALESCE(SUM(CASE WHEN lifecycle_state = 'active' THEN file_size ELSE 0 END), 0) AS total_bytes,
+          COUNT(CASE WHEN lifecycle_state = 'active' AND storage_tier = 'local' THEN 1 END) AS local_active_count,
+          COALESCE(SUM(CASE WHEN lifecycle_state = 'active' AND storage_tier = 'local' THEN file_size ELSE 0 END), 0) AS local_active_bytes,
+          COUNT(CASE WHEN lifecycle_state = 'active' AND storage_tier = 'cloud_archived' THEN 1 END) AS cloud_archived_count,
+          COALESCE(SUM(CASE WHEN lifecycle_state = 'active' AND storage_tier = 'cloud_archived' THEN file_size ELSE 0 END), 0) AS cloud_archived_bytes,
           COUNT(CASE WHEN lifecycle_state = 'active' AND backup_state = 'unbacked_up' THEN 1 END) AS unbacked_count,
           COALESCE(SUM(CASE WHEN lifecycle_state = 'active' AND backup_state = 'unbacked_up' THEN file_size ELSE 0 END), 0) AS unbacked_bytes,
           COUNT(CASE WHEN lifecycle_state = 'active' AND backup_state = 'in_batch' THEN 1 END) AS in_batch_count,
@@ -920,11 +1028,20 @@ export class VaultDatabase {
       )
       .get(vaultId) as { pending_batches: number; last_confirmed_at: string | null };
 
+    const queueRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM offload_queue WHERE vault_id = ?`)
+      .get(vaultId) as { cnt: number };
+
     return {
       totalCount: Number(row.total_count ?? 0),
       photoCount: Number(row.photo_count ?? 0),
       videoCount: Number(row.video_count ?? 0),
       totalBytes: Number(row.total_bytes ?? 0),
+      localActiveCount: Number(row.local_active_count ?? 0),
+      localActiveBytes: Number(row.local_active_bytes ?? 0),
+      cloudArchivedCount: Number(row.cloud_archived_count ?? 0),
+      cloudArchivedBytes: Number(row.cloud_archived_bytes ?? 0),
+      offloadQueueCount: Number(queueRow?.cnt ?? 0),
       unbackedUpCount: Number(row.unbacked_count ?? 0),
       unbackedUpBytes: Number(row.unbacked_bytes ?? 0),
       inBatchCount: Number(row.in_batch_count ?? 0),
@@ -1044,6 +1161,8 @@ export class VaultDatabase {
       isCriticalMeta: boolean;
     }>;
     linkedMediaIds: string[];
+    totalFolders?: number;
+    dFolders?: number;
   }): ChangeBatchSummary {
     const now = new Date().toISOString();
     const snapshotId = crypto.randomUUID();
@@ -1073,8 +1192,8 @@ export class VaultDatabase {
     const batchNumber = Number(nextNumRow.next_num);
 
     const insertSnap = this.db.prepare(`
-      INSERT INTO cipher_snapshots (id, vault_id, total_files, total_bytes, is_confirmed, created_at)
-      VALUES (?, ?, ?, ?, 0, ?)
+      INSERT INTO cipher_snapshots (id, vault_id, total_files, total_bytes, total_folders, d_folders, is_confirmed, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 0, ?)
     `);
     const insertEntry = this.db.prepare(`
       INSERT INTO cipher_entries (snapshot_id, cipher_rel_path, file_size, mtime_ms, cipher_sha256, is_critical_meta)
@@ -1099,7 +1218,15 @@ export class VaultDatabase {
     `);
 
     const tx = this.db.transaction(() => {
-      insertSnap.run(snapshotId, params.vaultId, params.entries.length, totalBytes, now);
+      insertSnap.run(
+        snapshotId,
+        params.vaultId,
+        params.entries.length,
+        totalBytes,
+        params.totalFolders ?? 0,
+        params.dFolders ?? 0,
+        now
+      );
       for (const e of params.entries) {
         insertEntry.run(
           snapshotId,
@@ -1215,12 +1342,166 @@ export class VaultDatabase {
       }
     }
 
+    const vault = this.getVault(batch.vaultId);
+    const latestSnap = this.getLatestConfirmedSnapshot(batch.vaultId);
+    const isLatestOrPending =
+      batch.status === 'pending_upload' || latestSnap?.id === batch.targetSnapshotId;
+
     return {
       batch,
       cipherDiffs,
       linkedMedia,
-      linkedMediaHiddenBecauseLocked: !includePlainMedia
+      linkedMediaHiddenBecauseLocked: !includePlainMedia,
+      snapshotSummary: this.getSnapshotFolderSummary(
+        batch.targetSnapshotId,
+        isLatestOrPending && vault ? vault.cipherRootPath : undefined
+      )
     };
+  }
+
+  getSnapshotFolderSummary(
+    snapshotId: string,
+    liveCipherRootFallback?: string
+  ): SnapshotFolderSummary {
+    const snapRow = this.db
+      .prepare(`SELECT total_folders, d_folders FROM cipher_snapshots WHERE id = ?`)
+      .get(snapshotId) as { total_folders?: number; d_folders?: number } | undefined;
+    const storedFolders = Number(snapRow?.total_folders ?? 0);
+    const storedDFolders = Number(snapRow?.d_folders ?? 0);
+
+    const rows = this.db
+      .prepare(
+        `SELECT cipher_rel_path, file_size
+         FROM cipher_entries
+         WHERE snapshot_id = ?
+         ORDER BY cipher_rel_path ASC`
+      )
+      .all(snapshotId) as Array<Record<string, unknown>>;
+
+    let totalFiles = 0;
+    let totalBytes = 0;
+    let dFolderFiles = 0;
+    const folderSet = new Set<string>();
+    const dFolderSet = new Set<string>();
+    const nonDFiles: Array<{ cipherRelPath: string; fileSize: number }> = [];
+
+    for (const r of rows) {
+      const relPath = String(r.cipher_rel_path);
+      const base = path.posix.basename(relPath);
+      if (shouldIgnoreEntry(base)) continue;
+
+      const size = Number(r.file_size ?? 0);
+      totalFiles += 1;
+      totalBytes += size;
+
+      if (relPath.startsWith('d/')) {
+        dFolderFiles += 1;
+      } else if (nonDFiles.length < 30) {
+        nonDFiles.push({ cipherRelPath: relPath, fileSize: size });
+      }
+
+      const parts = relPath.split('/');
+      if (parts.length > 1) {
+        let acc = '';
+        for (let i = 0; i < parts.length - 1; i++) {
+          acc = acc ? `${acc}/${parts[i]}` : parts[i];
+          folderSet.add(acc);
+          if (i >= 1 && parts[0] === 'd') {
+            dFolderSet.add(acc);
+          }
+        }
+      }
+    }
+
+    let folderCount = storedFolders > 0 ? storedFolders : folderSet.size;
+    if (storedFolders === 0 && liveCipherRootFallback && fs.existsSync(liveCipherRootFallback)) {
+      const liveCount = countAllSubdirectoriesSync(liveCipherRootFallback);
+      if (liveCount >= folderSet.size) {
+        folderCount = liveCount;
+      }
+    }
+
+    let dFolderFolders = storedDFolders > 0 ? storedDFolders : dFolderSet.size;
+    if (storedDFolders === 0 && liveCipherRootFallback) {
+      const liveDDir = path.join(liveCipherRootFallback, 'd');
+      if (fs.existsSync(liveDDir)) {
+        const liveDCount = countAllSubdirectoriesSync(liveDDir);
+        if (liveDCount >= dFolderSet.size) {
+          dFolderFolders = liveDCount;
+        }
+      }
+    }
+
+    return {
+      totalFiles,
+      totalBytes,
+      folderCount,
+      dFolderFiles,
+      dFolderFolders,
+      nonDFiles
+    };
+  }
+
+  getCloudAuditMap(
+    vaultId: string
+  ): Map<string, { lastVerifiedSha256: string; lastVerifiedAt: string; verifyCount: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT cipher_rel_path, last_verified_sha256, last_verified_at, verify_count
+         FROM cipher_cloud_audits
+         WHERE vault_id = ?`
+      )
+      .all(vaultId) as Array<Record<string, unknown>>;
+    const map = new Map<
+      string,
+      { lastVerifiedSha256: string; lastVerifiedAt: string; verifyCount: number }
+    >();
+    for (const r of rows) {
+      map.set(String(r.cipher_rel_path), {
+        lastVerifiedSha256: String(r.last_verified_sha256),
+        lastVerifiedAt: String(r.last_verified_at),
+        verifyCount: Number(r.verify_count ?? 1)
+      });
+    }
+    return map;
+  }
+
+  upsertCloudAuditRecords(
+    vaultId: string,
+    records: Array<{ cipherRelPath: string; sha256: string }>
+  ): void {
+    if (records.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO cipher_cloud_audits (vault_id, cipher_rel_path, last_verified_sha256, last_verified_at, verify_count)
+       VALUES (?, ?, ?, ?, 1)
+       ON CONFLICT(vault_id, cipher_rel_path) DO UPDATE SET
+         last_verified_sha256 = excluded.last_verified_sha256,
+         last_verified_at = excluded.last_verified_at,
+         verify_count = cipher_cloud_audits.verify_count + 1`
+    );
+    const tx = this.db.transaction(() => {
+      for (const rec of records) {
+        stmt.run(vaultId, rec.cipherRelPath, rec.sha256, now);
+      }
+    });
+    tx();
+  }
+
+  getCipherToPlainNameMap(vaultId: string): Map<string, string> {
+    const rows = this.db
+      .prepare(
+        `SELECT mcm.cipher_rel_path, mi.file_name
+         FROM media_cipher_mappings mcm
+         JOIN media_items mi ON mi.id = mcm.media_id
+         WHERE mcm.vault_id = ?`
+      )
+      .all(vaultId) as Array<Record<string, unknown>>;
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      map.set(String(r.cipher_rel_path), String(r.file_name));
+    }
+    return map;
   }
 
   confirmChangeBatchUploaded(batchId: string, userNote?: string): ChangeBatchSummary {
@@ -1430,6 +1711,9 @@ export class VaultDatabase {
       firstSeenAt: String(row.first_seen_at),
       isFavorite: Boolean(row.is_favorite),
       lifecycleState: String(row.lifecycle_state) as MediaItem['lifecycleState'],
+      storageTier:
+        String(row.storage_tier ?? 'local') === 'cloud_archived' ? 'cloud_archived' : 'local',
+      offloadedAt: row.offloaded_at ? String(row.offloaded_at) : null,
       backupState: String(row.backup_state) as MediaItem['backupState'],
       lastBatchId: row.last_batch_id ? String(row.last_batch_id) : null,
       lastBatchNumber:
@@ -1460,7 +1744,7 @@ export class VaultDatabase {
     const rows = this.db
       .prepare(
         `SELECT id, file_size, mtime_ms FROM media_items
-         WHERE vault_id = ? AND lifecycle_state = 'active'`
+         WHERE vault_id = ? AND lifecycle_state = 'active' AND storage_tier = 'local'`
       )
       .all(vaultId) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
@@ -1468,6 +1752,20 @@ export class VaultDatabase {
       fileSize: Number(r.file_size),
       mtimeMs: Number(r.mtime_ms)
     }));
+  }
+
+  getActiveMediaHashesByRelPath(vaultId: string): Map<string, string> {
+    const rows = this.db
+      .prepare(
+        `SELECT relative_path, content_sha256 FROM media_items
+         WHERE vault_id = ? AND lifecycle_state = 'active' AND content_sha256 IS NOT NULL`
+      )
+      .all(vaultId) as Array<Record<string, unknown>>;
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      map.set(String(r.relative_path), String(r.content_sha256));
+    }
+    return map;
   }
 
   getMissingMediaWithoutMapping(
@@ -1501,11 +1799,14 @@ export class VaultDatabase {
     }>
   ): void {
     const now = new Date().toISOString();
-    // Only refresh mappings for active media; preserve historical mappings of missing media for cloud recovery!
+    // Only refresh mappings for active local media; preserve historical mappings of missing & cloud_archived media for cloud recovery!
     const delStmt = this.db.prepare(`
       DELETE FROM media_cipher_mappings
       WHERE vault_id = ?
-        AND media_id IN (SELECT id FROM media_items WHERE vault_id = ? AND lifecycle_state = 'active')
+        AND media_id IN (
+          SELECT id FROM media_items
+          WHERE vault_id = ? AND lifecycle_state = 'active' AND storage_tier = 'local'
+        )
     `);
     const insStmt = this.db.prepare(`
       INSERT OR REPLACE INTO media_cipher_mappings (
@@ -1565,6 +1866,334 @@ export class VaultDatabase {
       }
     });
     tx();
+  }
+
+  // ---- Cloud Archive (Offload) & Authoritative Retained Manifest ----
+
+  getOffloadedCiphersMap(vaultId: string): Map<
+    string,
+    {
+      mediaId: string;
+      cipherRelPath: string;
+      fileSize: number;
+      cipherSha256: string | null;
+      offloadedAt: string;
+    }
+  > {
+    const rows = this.db
+      .prepare(
+        `SELECT media_id, cipher_rel_path, file_size, cipher_sha256, offloaded_at
+         FROM offloaded_ciphers
+         WHERE vault_id = ?`
+      )
+      .all(vaultId) as Array<Record<string, unknown>>;
+
+    const map = new Map<
+      string,
+      {
+        mediaId: string;
+        cipherRelPath: string;
+        fileSize: number;
+        cipherSha256: string | null;
+        offloadedAt: string;
+      }
+    >();
+    for (const r of rows) {
+      map.set(String(r.cipher_rel_path), {
+        mediaId: String(r.media_id),
+        cipherRelPath: String(r.cipher_rel_path),
+        fileSize: Number(r.file_size),
+        cipherSha256: r.cipher_sha256 ? String(r.cipher_sha256) : null,
+        offloadedAt: String(r.offloaded_at)
+      });
+    }
+    return map;
+  }
+
+  markMediaOffloaded(
+    vaultId: string,
+    entries: Array<{
+      mediaId: string;
+      cipherRelPath: string;
+      cipherFileSize: number;
+      cipherSha256: string | null;
+    }>
+  ): void {
+    if (entries.length === 0) return;
+    const now = new Date().toISOString();
+    const updateMediaStmt = this.db.prepare(`
+      UPDATE media_items
+      SET storage_tier = 'cloud_archived', offloaded_at = ?
+      WHERE id = ? AND vault_id = ? AND lifecycle_state = 'active'
+    `);
+    const insOffloadStmt = this.db.prepare(`
+      INSERT OR REPLACE INTO offloaded_ciphers (
+        vault_id, cipher_rel_path, media_id, file_size, cipher_sha256, offloaded_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    const delQueueStmt = this.db.prepare(
+      `DELETE FROM offload_queue WHERE vault_id = ? AND media_id = ?`
+    );
+    const tx = this.db.transaction(() => {
+      for (const e of entries) {
+        updateMediaStmt.run(now, e.mediaId, vaultId);
+        insOffloadStmt.run(
+          vaultId,
+          e.cipherRelPath,
+          e.mediaId,
+          e.cipherFileSize,
+          e.cipherSha256,
+          now
+        );
+        delQueueStmt.run(vaultId, e.mediaId);
+      }
+    });
+    tx();
+  }
+
+  listOffloadQueueEntries(
+    vaultId: string
+  ): Array<{ mediaId: string; action: OffloadQueueAction; queuedAt: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT oq.media_id, oq.action, oq.queued_at
+         FROM offload_queue oq
+         JOIN media_items m ON m.id = oq.media_id
+         WHERE oq.vault_id = ? AND m.lifecycle_state != 'deleted'
+         ORDER BY oq.queued_at DESC`
+      )
+      .all(vaultId) as Array<{ media_id: string; action: string; queued_at: string }>;
+    return rows.map((r) => ({
+      mediaId: String(r.media_id),
+      action: r.action === 'delete' ? 'delete' : 'offload',
+      queuedAt: String(r.queued_at)
+    }));
+  }
+
+  addToOffloadQueue(
+    vaultId: string,
+    mediaIds: string[],
+    action: OffloadQueueAction = 'offload'
+  ): number {
+    if (mediaIds.length === 0) return 0;
+    const now = new Date().toISOString();
+    const checkOffloadStmt = this.db.prepare(`
+      SELECT id FROM media_items
+      WHERE id = ? AND vault_id = ? AND lifecycle_state = 'active' AND storage_tier = 'local'
+    `);
+    const checkDeleteStmt = this.db.prepare(`
+      SELECT id FROM media_items
+      WHERE id = ? AND vault_id = ? AND lifecycle_state != 'deleted'
+    `);
+    const upsertStmt = this.db.prepare(`
+      INSERT INTO offload_queue (vault_id, media_id, action, queued_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(vault_id, media_id) DO UPDATE SET action = excluded.action, queued_at = excluded.queued_at
+    `);
+    let count = 0;
+    const tx = this.db.transaction((ids: string[]) => {
+      for (const id of ids) {
+        const exists = (action === 'delete' ? checkDeleteStmt : checkOffloadStmt).get(
+          id,
+          vaultId
+        ) as { id: string } | undefined;
+        if (!exists) continue;
+        upsertStmt.run(vaultId, id, action, now);
+        count += 1;
+      }
+    });
+    tx(mediaIds);
+    return count;
+  }
+
+  hasIdenticalContentForSameCipherSize(
+    vaultId: string,
+    expectedCipherSize: number,
+    contentSha256: string | null
+  ): boolean {
+    if (!contentSha256) return false;
+    const rows = this.db
+      .prepare(
+        `SELECT m.id, m.content_sha256
+         FROM media_items m
+         JOIN media_cipher_mappings mcm ON mcm.media_id = m.id
+         WHERE m.vault_id = ? AND m.lifecycle_state = 'active' AND m.storage_tier = 'local'
+           AND mcm.cipher_file_size = ?`
+      )
+      .all(vaultId, expectedCipherSize) as Array<{ id: string; content_sha256: string | null }>;
+    if (rows.length === 0) return false;
+    return rows.every((r) => r.content_sha256 === contentSha256);
+  }
+
+  removeFromOffloadQueue(vaultId: string, mediaIds: string[]): number {
+    if (mediaIds.length === 0) return 0;
+    const delStmt = this.db.prepare(
+      `DELETE FROM offload_queue WHERE vault_id = ? AND media_id = ?`
+    );
+    let removed = 0;
+    const tx = this.db.transaction((ids: string[]) => {
+      for (const id of ids) {
+        const info = delStmt.run(vaultId, id);
+        if (info.changes > 0) removed += 1;
+      }
+    });
+    tx(mediaIds);
+    return removed;
+  }
+
+  clearOffloadQueue(vaultId: string): number {
+    const info = this.db.prepare(`DELETE FROM offload_queue WHERE vault_id = ?`).run(vaultId);
+    return info.changes;
+  }
+
+  isMediaInOffloadQueue(vaultId: string, mediaId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 AS ok FROM offload_queue WHERE vault_id = ? AND media_id = ?`)
+      .get(vaultId, mediaId) as { ok: number } | undefined;
+    return Boolean(row);
+  }
+
+  upsertSystemNoiseCiphers(
+    vaultId: string,
+    entries: Array<{ cipherRelPath: string; noiseKind: 'ds_store' | 'apple_double' }>
+  ): void {
+    if (entries.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO system_noise_ciphers (vault_id, cipher_rel_path, noise_kind, detected_at)
+      VALUES (?, ?, ?, ?)
+    `);
+    const tx = this.db.transaction(() => {
+      for (const e of entries) {
+        stmt.run(vaultId, e.cipherRelPath, e.noiseKind, now);
+      }
+    });
+    tx();
+  }
+
+  getSystemNoiseCipherSet(vaultId: string): Set<string> {
+    const rows = this.db
+      .prepare(`SELECT cipher_rel_path FROM system_noise_ciphers WHERE vault_id = ?`)
+      .all(vaultId) as Array<{ cipher_rel_path: string }>;
+    return new Set(rows.map((r) => String(r.cipher_rel_path)));
+  }
+
+  getDeletedMediaCipherSet(vaultId: string): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT mcm.cipher_rel_path
+         FROM media_cipher_mappings mcm
+         JOIN media_items m ON m.id = mcm.media_id
+         WHERE mcm.vault_id = ? AND m.lifecycle_state = 'deleted'`
+      )
+      .all(vaultId) as Array<{ cipher_rel_path: string }>;
+    return new Set(rows.map((r) => String(r.cipher_rel_path)));
+  }
+
+  restoreOffloadedByCipherPaths(vaultId: string, cipherRelPaths: string[]): number {
+    if (cipherRelPaths.length === 0) return 0;
+    const findStmt = this.db.prepare(`
+      SELECT media_id FROM offloaded_ciphers
+      WHERE vault_id = ? AND cipher_rel_path = ?
+    `);
+    const findByMappingStmt = this.db.prepare(`
+      SELECT media_id FROM media_cipher_mappings
+      WHERE vault_id = ? AND cipher_rel_path = ?
+    `);
+    const updateMediaStmt = this.db.prepare(`
+      UPDATE media_items
+      SET lifecycle_state = 'active', storage_tier = 'local', offloaded_at = NULL
+      WHERE id = ? AND vault_id = ? AND lifecycle_state != 'deleted'
+    `);
+    const delOffloadStmt = this.db.prepare(`
+      DELETE FROM offloaded_ciphers WHERE vault_id = ? AND cipher_rel_path = ?
+    `);
+
+    let restored = 0;
+    const tx = this.db.transaction((paths: string[]) => {
+      for (const relPath of paths) {
+        const offRow = findStmt.get(vaultId, relPath) as { media_id: string } | undefined;
+        const mapRows = findByMappingStmt.all(vaultId, relPath) as Array<{ media_id: string }>;
+        const targetIds = new Set<string>();
+        if (offRow?.media_id) targetIds.add(offRow.media_id);
+        for (const mr of mapRows) targetIds.add(mr.media_id);
+
+        if (offRow) {
+          delOffloadStmt.run(vaultId, relPath);
+        }
+        for (const id of targetIds) {
+          const info = updateMediaStmt.run(id, vaultId);
+          if (info.changes > 0) restored += 1;
+        }
+      }
+    });
+    tx(cipherRelPaths);
+    return restored;
+  }
+
+  listCloudOrMissingMediaIds(vaultId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM media_items
+         WHERE vault_id = ?
+           AND (
+             (lifecycle_state = 'active' AND storage_tier = 'cloud_archived')
+             OR lifecycle_state = 'missing'
+           )
+         ORDER BY file_size DESC, modified_at DESC`
+      )
+      .all(vaultId) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
+  }
+
+  listRetainedMediaForManifest(vaultId: string): {
+    entries: RetainedManifestEntry[];
+    excludedDeletedCount: number;
+  } {
+    const rows = this.db
+      .prepare(
+        `SELECT m.id, m.file_size, m.media_type, m.content_sha256,
+                m.storage_tier, m.lifecycle_state, m.backup_state, m.offloaded_at,
+                COALESCE(oc.cipher_rel_path, mcm.cipher_rel_path) AS cipher_rel_path,
+                COALESCE(oc.file_size, mcm.cipher_file_size) AS cipher_file_size,
+                COALESCE(oc.cipher_sha256, mcm.cipher_sha256) AS cipher_sha256
+         FROM media_items m
+         LEFT JOIN offloaded_ciphers oc ON oc.media_id = m.id AND oc.vault_id = m.vault_id
+         LEFT JOIN media_cipher_mappings mcm ON mcm.media_id = m.id
+         WHERE m.vault_id = ? AND m.lifecycle_state != 'deleted'
+         ORDER BY m.storage_tier ASC, m.file_size DESC, m.id ASC`
+      )
+      .all(vaultId) as Array<Record<string, unknown>>;
+
+    const delRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM media_items
+         WHERE vault_id = ? AND lifecycle_state = 'deleted'`
+      )
+      .get(vaultId) as { cnt: number };
+
+    const entries: RetainedManifestEntry[] = rows.map((r) => ({
+      mediaId: String(r.id),
+      cipherRelPath: r.cipher_rel_path ? String(r.cipher_rel_path) : null,
+      cipherFileSize:
+        r.cipher_file_size !== null && r.cipher_file_size !== undefined
+          ? Number(r.cipher_file_size)
+          : null,
+      cipherSha256: r.cipher_sha256 ? String(r.cipher_sha256) : null,
+      contentSha256: r.content_sha256 ? String(r.content_sha256) : null,
+      fileSize: Number(r.file_size),
+      mediaType: r.media_type === 'video' ? 'video' : 'photo',
+      storageTier:
+        String(r.storage_tier ?? 'local') === 'cloud_archived' ? 'cloud_archived' : 'local',
+      lifecycleState: String(r.lifecycle_state) === 'missing' ? 'missing' : 'active',
+      backupState: String(r.backup_state) as RetainedManifestEntry['backupState'],
+      offloadedAt: r.offloaded_at ? String(r.offloaded_at) : null
+    }));
+
+    return {
+      entries,
+      excludedDeletedCount: Number(delRow?.cnt ?? 0)
+    };
   }
 
   // ---- App Settings ----
@@ -1824,4 +2453,26 @@ export class VaultDatabase {
       confirmedAt: row.confirmed_at ? String(row.confirmed_at) : null
     };
   }
+}
+
+function countAllSubdirectoriesSync(rootDir: string): number {
+  let count = 0;
+  const stack: string[] = [rootDir];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (shouldIgnoreEntry(e.name)) continue;
+      if (e.isDirectory()) {
+        count += 1;
+        stack.push(path.join(current, e.name));
+      }
+    }
+  }
+  return count;
 }

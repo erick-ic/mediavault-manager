@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
+  Cloud,
+  CloudDownload,
   ExternalLink,
   FolderSearch,
   Play,
@@ -20,6 +22,7 @@ interface MediaPreviewModalProps {
   onNext: () => void;
   onClose: () => void;
   onReveal: (item: MediaItem) => void;
+  onOpenDownloadGuide?: (item: MediaItem) => void;
 }
 
 export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
@@ -29,7 +32,8 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   onPrev,
   onNext,
   onClose,
-  onReveal
+  onReveal,
+  onOpenDownloadGuide
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [videoCodecUnsupported, setVideoCodecUnsupported] = useState(false);
@@ -65,7 +69,8 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const mediaSrc = `mv-media://${item.id}`;
   const isDeleted = item.lifecycleState === 'deleted';
   const isMissing = item.lifecycleState === 'missing';
-  const isUnavailable = isMissing || isDeleted || photoLoadFailed;
+  const isCloudArchived = item.lifecycleState === 'active' && item.storageTier === 'cloud_archived';
+  const isUnavailable = isMissing || isDeleted || isCloudArchived || photoLoadFailed;
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-slate-950/92 text-white backdrop-blur-xl">
@@ -145,21 +150,48 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 className="mb-4 max-h-56 rounded-xl object-contain opacity-85"
               />
             )}
-            <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-3 py-1 text-[12px] font-medium text-amber-300">
-              <AlertTriangle className="h-3.5 w-3.5" />
-              {isDeleted
-                ? '该历史记录对应的文件已删除'
-                : photoLoadFailed && !isMissing
-                  ? '挂载盘中未找到原文件'
-                  : '本地原文件已删除或缺失'}
+            <div
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium ${
+                isCloudArchived
+                  ? 'bg-white/15 text-white/90'
+                  : 'bg-amber-500/20 text-amber-300'
+              }`}
+            >
+              {isCloudArchived ? (
+                <Cloud className="h-3.5 w-3.5" />
+              ) : (
+                <AlertTriangle className="h-3.5 w-3.5" />
+              )}
+              {isCloudArchived
+                ? '云端已归档 · 本地空间已释放'
+                : isDeleted
+                  ? '该历史记录对应的文件已彻底删除'
+                  : photoLoadFailed && !isMissing
+                    ? '挂载盘中未找到原文件'
+                    : '本地原文件已删除或缺失'}
             </div>
             <p className="mt-2.5 text-[12px] leading-relaxed text-white/70">
-              {isDeleted
-                ? '此项仅作为历史上传批次的审计记录保留，本地原文件与缩略图均已清理。'
-                : photoLoadFailed && !isMissing
-                  ? '文件可能已在挂载盘中被手动删除、移动或重命名，请点击「刷新图库索引」以同步最新状态。'
-                  : '当前仅保留加密缩略图与历史索引记录，无法直接播放原文件。请关闭预览并在右侧栏复制百度网盘密文路径进行恢复。'}
+              {isCloudArchived
+                ? '原件已安全保留在百度网盘及「确定保存文件清单」中，当前本地仅保留加密缩略图与索引。需要查看原件时可随时生成云盘下载清单并一键归位。'
+                : isDeleted
+                  ? '此项仅作为历史上传批次的审计记录保留，本地原文件与缩略图均已清理。'
+                  : photoLoadFailed && !isMissing
+                    ? '文件可能已在挂载盘中被手动删除、移动或重命名，请点击「刷新图库索引」以同步最新状态。'
+                    : '当前仅保留加密缩略图与历史索引记录，无法直接播放原文件。请关闭预览并在右侧栏复制百度网盘密文路径进行恢复。'}
             </p>
+            {(isCloudArchived || isMissing) && onOpenDownloadGuide && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenDownloadGuide(item);
+                }}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/12 px-3.5 py-2 text-[12px] font-medium text-white transition-colors hover:bg-white/20"
+              >
+                <CloudDownload className="h-3.5 w-3.5" />
+                生成云盘按需下载清单
+              </button>
+            )}
           </div>
         ) : item.mediaType === 'photo' ? (
           <img

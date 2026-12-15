@@ -6,6 +6,7 @@ tests/
 *.tsbuildinfo
 *.log
 *.mvbackup
+*.mvskeleton
 *.db
 *.db-*
 *.dmg

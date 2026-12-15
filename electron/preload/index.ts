@@ -1,12 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AppSettings,
+  CloudAuditProgress,
   CreateVaultInput,
   MediaQueryOptions,
   MediaVaultAPI,
+  OffloadQueueAction,
   ScanProgress,
   UpdateVaultInput,
-  VaultWithStatus
+  VaultWithStatus,
+  VerificationProgress
 } from '../../shared/types';
 
 const api: MediaVaultAPI = {
@@ -76,8 +79,35 @@ const api: MediaVaultAPI = {
     ipcRenderer.invoke('verify:local', vaultId, snapshotId),
   verifyRestoreStagingDir: (vaultId: string, snapshotId: string, stagingDir: string) =>
     ipcRenderer.invoke('verify:restore-staging', vaultId, snapshotId, stagingDir),
-  spotCheckRestoredMedia: (unlockedDir: string, sampleLimit = 20) =>
-    ipcRenderer.invoke('verify:spot-check', unlockedDir, sampleLimit),
+  onVerificationProgress: (callback: (progress: VerificationProgress) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: VerificationProgress) =>
+      callback(progress);
+    ipcRenderer.on('verify:progress', handler);
+    return () => ipcRenderer.removeListener('verify:progress', handler);
+  },
+  inspectVaultTopology: (vaultId: string, customDir?: string) =>
+    ipcRenderer.invoke('verify:topology', vaultId, customDir),
+  exportVaultSkeleton: (vaultId: string) => ipcRenderer.invoke('verify:export-skeleton', vaultId),
+  restoreVaultSkeleton: (
+    vaultId: string,
+    options?: { targetDir?: string; overwriteExisting?: boolean }
+  ) => ipcRenderer.invoke('verify:restore-skeleton', vaultId, options),
+  getCloudAuditPlan: (vaultId: string, sampleCount = 6) =>
+    ipcRenderer.invoke('verify:cloud-audit-plan', vaultId, sampleCount),
+  verifyCloudAuditDownloads: (
+    vaultId: string,
+    sourcePaths: string[],
+    options?: { skeletonOnly?: boolean }
+  ) => ipcRenderer.invoke('verify:cloud-audit-check', vaultId, sourcePaths, options),
+  cancelCloudAudit: (vaultId: string) => ipcRenderer.invoke('verify:cloud-audit-cancel', vaultId),
+  onCloudAuditProgress: (callback: (progress: CloudAuditProgress) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: CloudAuditProgress) =>
+      callback(progress);
+    ipcRenderer.on('verify:cloud-audit-progress', handler);
+    return () => ipcRenderer.removeListener('verify:cloud-audit-progress', handler);
+  },
+  spotCheckRestoredMedia: (vaultId: string, unlockedDir: string, sampleLimit = 20) =>
+    ipcRenderer.invoke('verify:spot-check', vaultId, unlockedDir, sampleLimit),
   listVerificationHistory: (vaultId: string) => ipcRenderer.invoke('verify:history', vaultId),
   autoPlaceDownloadedCiphers: (vaultId: string, sourcePaths: string[]) =>
     ipcRenderer.invoke('verify:auto-place-ciphers', vaultId, sourcePaths),
@@ -89,6 +119,34 @@ const api: MediaVaultAPI = {
   syncMediaCipherMappings: (vaultId: string) => ipcRenderer.invoke('mapping:sync', vaultId),
   getOnDemandDownloadGuide: (vaultId: string, mediaId: string) =>
     ipcRenderer.invoke('mapping:download-guide', vaultId, mediaId),
+  getBatchOnDemandDownloadGuide: (vaultId: string, mediaIds?: string[]) =>
+    ipcRenderer.invoke('mapping:batch-download-guide', vaultId, mediaIds),
+
+  getOffloadQueueActions: (vaultId: string) => ipcRenderer.invoke('offload:queue-actions', vaultId),
+  getOffloadQueueDetail: (vaultId: string) => ipcRenderer.invoke('offload:queue-detail', vaultId),
+  addToOffloadQueue: (
+    vaultId: string,
+    mediaIds: string[],
+    action: OffloadQueueAction = 'offload'
+  ) => ipcRenderer.invoke('offload:queue-add', vaultId, mediaIds, action),
+  removeFromOffloadQueue: (vaultId: string, mediaIds: string[]) =>
+    ipcRenderer.invoke('offload:queue-remove', vaultId, mediaIds),
+  clearOffloadQueue: (vaultId: string) => ipcRenderer.invoke('offload:queue-clear', vaultId),
+  executeOffloadQueue: (vaultId: string) => ipcRenderer.invoke('offload:queue-execute', vaultId),
+  requestOffloadQueueReveal: (vaultId: string) =>
+    ipcRenderer.invoke('offload:queue-request-reveal', vaultId),
+  revokeOffloadQueueReveal: (vaultId: string) =>
+    ipcRenderer.invoke('offload:queue-revoke-reveal', vaultId),
+  previewOffloadMedia: (vaultId: string, mediaIds: string[]) =>
+    ipcRenderer.invoke('offload:preview', vaultId, mediaIds),
+  offloadMediaToCloud: (vaultId: string, mediaIds: string[]) =>
+    ipcRenderer.invoke('offload:execute', vaultId, mediaIds),
+  permanentlyDeleteCloudOrMissingMedia: (vaultId: string, mediaIds: string[]) =>
+    ipcRenderer.invoke('media:delete-cloud-or-missing', vaultId, mediaIds),
+  getRetainedManifestSummary: (vaultId: string) =>
+    ipcRenderer.invoke('manifest:retained-summary', vaultId),
+  exportRetainedManifest: (vaultId: string) =>
+    ipcRenderer.invoke('manifest:export-retained', vaultId),
 
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (patch: Partial<AppSettings>) => ipcRenderer.invoke('settings:update', patch),

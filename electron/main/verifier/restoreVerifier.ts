@@ -8,6 +8,7 @@ import type {
   VerificationIssueItem,
   VerificationMode,
   VerificationOkItem,
+  VerificationProgress,
   VerificationReport
 } from '../../../shared/types';
 import { classifyMediaExt, shouldIgnoreEntry } from '../scanner/mediaProcessor';
@@ -36,7 +37,11 @@ export async function verifyCipherDirectoryAgainstSnapshot(
   vaultId: string,
   snapshotId: string,
   targetDir: string,
-  mode: VerificationMode
+  mode: VerificationMode,
+  options?: {
+    concurrency?: number;
+    onProgress?: (progress: VerificationProgress) => void;
+  }
 ): Promise<VerificationReport> {
   const vault = db.getVault(vaultId);
   if (!vault) throw new Error('保险库不存在');
@@ -67,77 +72,161 @@ export async function verifyCipherDirectoryAgainstSnapshot(
   }
 
   const expectedMap = db.getSnapshotEntriesMap(snapshotId);
+  const offloadedMap =
+    mode === 'local_check' ? db.getOffloadedCiphersMap(vaultId) : new Map();
+  const noiseCipherSet =
+    mode === 'local_check' ? db.getSystemNoiseCipherSet(vaultId) : new Set<string>();
+  const deletedCipherSet =
+    mode === 'local_check' ? db.getDeletedMediaCipherSet(vaultId) : new Set<string>();
   const actualFiles = new Map<string, { fullPath: string; fileSize: number }>();
   await walkAllFiles(resolvedTarget, resolvedTarget, actualFiles);
 
   const okItems: VerificationOkItem[] = [];
   const issues: VerificationIssueItem[] = [];
   let okCount = 0;
+  let offloadedCount = 0;
+  let systemNoiseCount = 0;
   let missingCount = 0;
   let corruptedCount = 0;
   let extraCount = 0;
 
-  for (const [relPath, expected] of expectedMap.entries()) {
-    const actual = actualFiles.get(relPath);
-    if (!actual) {
-      missingCount += 1;
-      issues.push({
-        cipherRelPath: relPath,
-        status: 'missing',
-        isCriticalMeta: expected.isCriticalMeta,
-        expectedSize: expected.fileSize,
-        actualSize: null,
-        reason: expected.isCriticalMeta ? '缺失关键保险库元数据文件（可能导致无法解锁）' : '文件缺失'
-      });
-      continue;
-    }
-
-    if (actual.fileSize !== expected.fileSize) {
-      corruptedCount += 1;
-      issues.push({
-        cipherRelPath: relPath,
-        status: 'corrupted',
-        isCriticalMeta: expected.isCriticalMeta,
-        expectedSize: expected.fileSize,
-        actualSize: actual.fileSize,
-        reason: `文件大小不一致（预期 ${expected.fileSize} B，实际 ${actual.fileSize} B）`
-      });
-      continue;
-    }
-
-    const actualSha = await sha256File(actual.fullPath);
-    if (actualSha !== expected.cipherSha256) {
-      corruptedCount += 1;
-      issues.push({
-        cipherRelPath: relPath,
-        status: 'corrupted',
-        isCriticalMeta: expected.isCriticalMeta,
-        expectedSize: expected.fileSize,
-        actualSize: actual.fileSize,
-        reason: '密文 SHA-256 哈希不一致（文件内容已损坏或版本不匹配）'
-      });
-      continue;
-    }
-
-    okCount += 1;
-    okItems.push({
-      cipherRelPath: relPath,
-      isCriticalMeta: expected.isCriticalMeta,
-      fileSize: actual.fileSize
-    });
+  const expectedList = Array.from(expectedMap.entries()).filter(
+    ([relPath]) => !shouldIgnoreEntry(path.posix.basename(relPath))
+  );
+  const totalFiles = expectedList.length;
+  let totalBytes = 0;
+  for (const [, exp] of expectedList) {
+    totalBytes += exp.fileSize;
   }
+
+  let processedFiles = 0;
+  let processedBytes = 0;
+  let lastEmitAt = 0;
+
+  const emitProgress = (force = false) => {
+    if (!options?.onProgress) return;
+    const now = Date.now();
+    if (!force && now - lastEmitAt < 120) return;
+    lastEmitAt = now;
+    options.onProgress({
+      vaultId,
+      mode,
+      processedFiles,
+      totalFiles,
+      processedBytes,
+      totalBytes
+    });
+  };
+
+  emitProgress(true);
+
+  const concurrency = Math.max(1, Math.min(8, options?.concurrency ?? 4));
+  let cursor = 0;
+
+  const worker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= expectedList.length) break;
+
+      const [relPath, expected] = expectedList[idx];
+      const actual = actualFiles.get(relPath);
+
+      if (!actual) {
+        if (mode === 'local_check' && !expected.isCriticalMeta && offloadedMap.has(relPath)) {
+          offloadedCount += 1;
+        } else {
+          missingCount += 1;
+          const isUserDeletedPendingBatch =
+            mode === 'local_check' && !expected.isCriticalMeta && deletedCipherSet.has(relPath);
+          issues.push({
+            cipherRelPath: relPath,
+            status: 'missing',
+            isCriticalMeta: expected.isCriticalMeta,
+            expectedSize: expected.fileSize,
+            actualSize: null,
+            reason: expected.isCriticalMeta
+              ? '缺失关键保险库元数据文件（可能导致无法解锁）'
+              : isUserDeletedPendingBatch
+                ? '你已主动彻底删除该本地文件，请前往「网盘上传批次」生成新批次以同步删除云端并更新基准'
+                : '文件缺失'
+          });
+        }
+      } else if (actual.fileSize !== expected.fileSize) {
+        if (mode === 'local_check' && !expected.isCriticalMeta && noiseCipherSet.has(relPath)) {
+          systemNoiseCount += 1;
+        } else {
+          corruptedCount += 1;
+          issues.push({
+            cipherRelPath: relPath,
+            status: 'corrupted',
+            isCriticalMeta: expected.isCriticalMeta,
+            expectedSize: expected.fileSize,
+            actualSize: actual.fileSize,
+            reason: `文件大小不一致（预期 ${expected.fileSize} B，实际 ${actual.fileSize} B）`
+          });
+        }
+      } else {
+        let actualSha: string | null = null;
+        try {
+          actualSha = await sha256File(actual.fullPath);
+        } catch {
+          actualSha = null;
+        }
+        if (actualSha !== expected.cipherSha256) {
+          if (mode === 'local_check' && !expected.isCriticalMeta && noiseCipherSet.has(relPath)) {
+            systemNoiseCount += 1;
+          } else {
+            corruptedCount += 1;
+            issues.push({
+              cipherRelPath: relPath,
+              status: 'corrupted',
+              isCriticalMeta: expected.isCriticalMeta,
+              expectedSize: expected.fileSize,
+              actualSize: actual.fileSize,
+              reason:
+                actualSha === null
+                  ? '文件读取失败（可能磁盘 I/O 错误或权限不足）'
+                  : '密文 SHA-256 哈希不一致（文件内容已损坏或版本不匹配）'
+            });
+          }
+        } else {
+          okCount += 1;
+          okItems.push({
+            cipherRelPath: relPath,
+            isCriticalMeta: expected.isCriticalMeta,
+            fileSize: actual.fileSize
+          });
+        }
+      }
+
+      processedFiles += 1;
+      processedBytes += expected.fileSize;
+      emitProgress(false);
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, totalFiles)) }, () => worker())
+  );
+
+  emitProgress(true);
 
   for (const [relPath, actual] of actualFiles.entries()) {
     if (!expectedMap.has(relPath)) {
-      extraCount += 1;
-      issues.push({
-        cipherRelPath: relPath,
-        status: 'extra',
-        isCriticalMeta: false,
-        expectedSize: null,
-        actualSize: actual.fileSize,
-        reason: '该文件不在所选历史快照中（可能是更新批次新增的文件或多余文件）'
-      });
+      if (mode === 'local_check' && noiseCipherSet.has(relPath)) {
+        systemNoiseCount += 1;
+      } else {
+        extraCount += 1;
+        issues.push({
+          cipherRelPath: relPath,
+          status: 'extra',
+          isCriticalMeta: false,
+          expectedSize: null,
+          actualSize: actual.fileSize,
+          reason: '该文件不在所选历史快照中（可能是更新批次新增的文件或多余文件）'
+        });
+      }
     }
   }
 
@@ -190,6 +279,8 @@ export async function verifyCipherDirectoryAgainstSnapshot(
     mode,
     overallStatus,
     okCount,
+    offloadedCount,
+    systemNoiseCount,
     missingCount,
     corruptedCount,
     extraCount,
@@ -200,11 +291,14 @@ export async function verifyCipherDirectoryAgainstSnapshot(
 }
 
 /**
- * Spot-checks media readability inside a restored & unlocked Cryptomator directory.
+ * Spot-checks media readability AND full-content SHA-256 integrity inside an unlocked Cryptomator directory.
+ * Reading the full file stream for SHA-256 forces Cryptomator to decrypt and verify every 32 KiB AES-GCM chunk,
+ * catching mid-file corruption that header-only checks (sharp.metadata / ffprobe) would miss.
  */
 export async function spotCheckUnlockedMedia(
   unlockedDir: string,
-  sampleLimit = 20
+  sampleLimit = 20,
+  expectedHashByRelPath?: Map<string, string>
 ): Promise<SpotCheckResult> {
   const resolved = path.resolve(unlockedDir);
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
@@ -223,14 +317,35 @@ export async function spotCheckUnlockedMedia(
           .slice(0, sampleLimit);
 
   let readableCount = 0;
+  let hashVerifiedCount = 0;
   const unreadablePaths: string[] = [];
+  const hashMismatchPaths: string[] = [];
 
   for (const item of selected) {
-    const ok =
+    const expectedSha = expectedHashByRelPath?.get(item.relPath);
+    let hashOk = true;
+
+    if (expectedSha) {
+      try {
+        const actualSha = await sha256File(item.fullPath);
+        if (actualSha === expectedSha) {
+          hashVerifiedCount += 1;
+        } else {
+          hashOk = false;
+          hashMismatchPaths.push(item.relPath);
+        }
+      } catch {
+        hashOk = false;
+        hashMismatchPaths.push(item.relPath);
+      }
+    }
+
+    const decodeOk =
       item.mediaType === 'photo'
         ? await checkPhotoReadable(item.fullPath)
         : await checkVideoReadable(item.fullPath);
-    if (ok) {
+
+    if (decodeOk && hashOk) {
       readableCount += 1;
     } else {
       unreadablePaths.push(item.relPath);
@@ -241,6 +356,8 @@ export async function spotCheckUnlockedMedia(
     totalFound: allMedia.length,
     checkedCount: selected.length,
     readableCount,
+    hashVerifiedCount,
+    hashMismatchCount: hashMismatchPaths.length,
     unreadableCount: unreadablePaths.length
   });
 
@@ -249,7 +366,9 @@ export async function spotCheckUnlockedMedia(
     checkedCount: selected.length,
     readableCount,
     unreadableCount: unreadablePaths.length,
-    unreadablePaths
+    unreadablePaths,
+    hashVerifiedCount,
+    hashMismatchPaths
   };
 }
 

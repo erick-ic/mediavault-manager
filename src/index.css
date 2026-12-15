@@ -1127,3 +1127,58 @@ html[data-theme="dark"] .text-red-700,
 html[data-theme="dark"] .text-red-600 { color: #fca5a5 !important; }
 html[data-theme="dark"] .text-purple-700 { color: #d8b4fe !important; }
 
+/* Theme-accent progress bar & smooth audit feedback animations */
+.accent-progress-fill {
+  background: linear-gradient(90deg, var(--accent), var(--accent-light));
+}
+
+@keyframes mv-progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.accent-progress-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.accent-progress-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.42) 50%,
+    transparent 100%
+  );
+  animation: mv-progress-shimmer 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes mv-audit-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.audit-result-enter {
+  animation: mv-audit-fade-in 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .accent-progress-shimmer::after,
+  .audit-result-enter {
+    animation: none;
+  }
+}
+

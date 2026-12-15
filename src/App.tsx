@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpDown,
   Check,
+  Cloud,
   CloudUpload,
   Copy,
   FileWarning,
@@ -10,6 +11,7 @@ import {
   GitCompareArrows,
   Image as ImageIcon,
   Images,
+  Layers,
   LayoutDashboard,
   Lock,
   LockOpen,
@@ -28,11 +30,11 @@ import {
 import type {
   AppSettings,
   CreateVaultInput,
-  DeleteMediaResult,
   DuplicateGroup,
   MediaFilterCategory,
   MediaItem,
   MediaSortBy,
+  OffloadQueueAction,
   ScanProgress,
   SortOrder,
   TagRecord,
@@ -44,12 +46,21 @@ import { ConfirmDialog } from './components/ConfirmDialog';
 import { DashboardView } from './components/DashboardView';
 import { DuplicatesView } from './components/DuplicatesView';
 import { MediaLibraryView } from './components/MediaLibraryView';
+import { OffloadQueueView } from './components/OffloadQueueView';
 import { RestoreVerifyView } from './components/RestoreVerifyView';
 import { SettingsView } from './components/SettingsView';
 import { VaultModal } from './components/VaultModal';
 import { useEscClose } from './utils/escManager';
+import { renderHighlightedGuideText } from './utils/highlightUiRefs';
 
-type NavSection = 'dashboard' | 'library' | 'duplicates' | 'batches' | 'verify' | 'settings';
+type NavSection =
+  | 'dashboard'
+  | 'library'
+  | 'duplicates'
+  | 'offload_queue'
+  | 'batches'
+  | 'verify'
+  | 'settings';
 
 const DEFAULT_SETTINGS: AppSettings = {
   themeMode: 'system',
@@ -138,6 +149,11 @@ const EMPTY_STATS: VaultStats = {
   photoCount: 0,
   videoCount: 0,
   totalBytes: 0,
+  localActiveCount: 0,
+  localActiveBytes: 0,
+  cloudArchivedCount: 0,
+  cloudArchivedBytes: 0,
+  offloadQueueCount: 0,
   unbackedUpCount: 0,
   unbackedUpBytes: 0,
   inBatchCount: 0,
@@ -197,6 +213,10 @@ export function App() {
   const [editingVault, setEditingVault] = useState<VaultWithStatus | null>(null);
   const [removingVault, setRemovingVault] = useState<VaultWithStatus | null>(null);
   const [deletingTag, setDeletingTag] = useState<TagRecord | null>(null);
+  const [offloadQueueActions, setOffloadQueueActions] = useState<
+    Record<string, OffloadQueueAction>
+  >({});
+  const [initialVerifyTab, setInitialVerifyTab] = useState<'quick_restore' | null>(null);
   const [sidebarTagInput, setSidebarTagInput] = useState('');
   const [vaultSortMenuOpen, setVaultSortMenuOpen] = useState(false);
   const vaultSortMenuRef = useRef<HTMLDivElement | null>(null);
@@ -260,12 +280,14 @@ export function App() {
 
   const loadStatsAndTags = useCallback(async () => {
     if (!activeVault) return;
-    const [nextStats, nextTags] = await Promise.all([
+    const [nextStats, nextTags, queueActions] = await Promise.all([
       window.mediaVault.getVaultStats(activeVault.id),
-      window.mediaVault.listTags(activeVault.id)
+      window.mediaVault.listTags(activeVault.id),
+      window.mediaVault.getOffloadQueueActions(activeVault.id)
     ]);
     setStats(nextStats);
     setTags(nextTags);
+    setOffloadQueueActions(queueActions);
   }, [activeVault]);
 
   const loadMedia = useCallback(async () => {
@@ -733,30 +755,19 @@ export function App() {
     await refreshAll();
   };
 
-  const handleConfirmDeleteDuplicates = async (
-    mediaIds: string[],
-    mode: 'trash' | 'unlink' = 'trash'
-  ): Promise<DeleteMediaResult> => {
-    if (!activeVault) return { deletedIds: [], failedIds: mediaIds };
-    const res = await window.mediaVault.deleteMediaFiles(activeVault.id, mediaIds, mode);
-    await Promise.all([loadStatsAndTags(), loadRecentMedia()]);
-    await loadDuplicates();
-    return res;
-  };
-
   const isScanning =
     scanProgress.phase === 'discovering' ||
     scanProgress.phase === 'indexing' ||
     scanProgress.phase === 'finalizing';
 
-  // Only switch to the "Pause" button for genuinely long scans (> 500ms) so fast incremental
-  // syncs don't flicker or remount the Sync button mid-spin.
+  // Only switch to the "Pause" button for genuinely long scans (> 1200ms) so fast incremental
+  // syncs never flash a transient Pause button.
   useEffect(() => {
     if (!isScanning) {
       setShowPauseBtn(false);
       return;
     }
-    const timer = setTimeout(() => setShowPauseBtn(true), 500);
+    const timer = setTimeout(() => setShowPauseBtn(true), 1200);
     return () => clearTimeout(timer);
   }, [isScanning]);
 
@@ -1118,6 +1129,17 @@ export function App() {
                 }}
               />
               <SidebarItem
+                icon={<Cloud className="h-4 w-4" />}
+                label="已归档"
+                badge={stats.cloudArchivedCount}
+                active={section === 'library' && !activeTagId && category === 'cloud_archived'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('cloud_archived');
+                }}
+              />
+              <SidebarItem
                 icon={<FileWarning className="h-4 w-4" />}
                 label="缺失文件"
                 badge={stats.missingCount}
@@ -1207,6 +1229,16 @@ export function App() {
           <div>
             <div className="mb-1 px-2 text-[11px] font-medium text-slate-400">密文与恢复</div>
             <div className="space-y-0.5">
+              <SidebarItem
+                icon={<Layers className="h-4 w-4" />}
+                label="待执行队列"
+                badge={stats.offloadQueueCount}
+                active={section === 'offload_queue'}
+                onClick={() => {
+                  setSection('offload_queue');
+                  setActiveTagId(null);
+                }}
+              />
               <SidebarItem
                 icon={<GitCompareArrows className="h-4 w-4" />}
                 label="网盘上传批次"
@@ -1309,6 +1341,15 @@ export function App() {
                 setSection('batches');
                 setActiveTagId(null);
               }}
+              onOpenCloudArchived={() => {
+                setSection('library');
+                setActiveTagId(null);
+                setCategory('cloud_archived');
+              }}
+              onOpenOffloadQueue={() => {
+                setSection('offload_queue');
+                setActiveTagId(null);
+              }}
               onRevealCipher={() => void window.mediaVault.revealCipherRootInFinder(activeVault.id)}
             />
           ) : section === 'library' ? (
@@ -1351,6 +1392,63 @@ export function App() {
                 await window.mediaVault.dismissMissingMedia(activeVault.id, mediaIds);
                 await refreshAll();
               }}
+              offloadQueueActions={offloadQueueActions}
+              onAddToOffloadQueue={async (mediaIds) => {
+                await window.mediaVault.addToOffloadQueue(activeVault.id, mediaIds, 'offload');
+                await loadStatsAndTags();
+              }}
+              onRemoveFromOffloadQueue={async (mediaIds) => {
+                await window.mediaVault.removeFromOffloadQueue(activeVault.id, mediaIds);
+                await loadStatsAndTags();
+              }}
+              onOpenOffloadQueue={() => {
+                setSection('offload_queue');
+                setActiveTagId(null);
+              }}
+              onOpenQuickRestore={() => {
+                setInitialVerifyTab('quick_restore');
+                setSection('verify');
+                setActiveTagId(null);
+              }}
+              onPermanentDeleteLocal={async (mediaIds) => {
+                await window.mediaVault.addToOffloadQueue(activeVault.id, mediaIds, 'delete');
+                await loadStatsAndTags();
+              }}
+              onPermanentDeleteCloudOrMissing={async (mediaIds) => {
+                await window.mediaVault.permanentlyDeleteCloudOrMissingMedia(
+                  activeVault.id,
+                  mediaIds
+                );
+                await refreshAll();
+              }}
+            />
+          ) : section === 'offload_queue' ? (
+            <OffloadQueueView
+              key={activeVault.id}
+              vault={activeVault}
+              onRefreshStatus={handleRefreshVault}
+              onQueueChanged={refreshAll}
+              onOpenLibrary={() => {
+                setSection('library');
+                setActiveTagId(null);
+                setCategory('all');
+              }}
+              onOpenCloudArchived={() => {
+                setSection('library');
+                setActiveTagId(null);
+                setCategory('cloud_archived');
+              }}
+              onOpenMediaItem={(mediaId) => {
+                setSearch('');
+                setActiveTagId(null);
+                setCategory('all');
+                setFocusMediaId(mediaId);
+                setSection('library');
+              }}
+              onOpenBatches={() => {
+                setSection('batches');
+                setActiveTagId(null);
+              }}
             />
           ) : section === 'duplicates' ? (
             <DuplicatesView
@@ -1363,7 +1461,19 @@ export function App() {
               onRevealInFinder={(item) =>
                 void window.mediaVault.revealMediaInFinder(activeVault.id, item.id)
               }
-              onConfirmDelete={handleConfirmDeleteDuplicates}
+              onQueueDelete={async (mediaIds) => {
+                const count = await window.mediaVault.addToOffloadQueue(
+                  activeVault.id,
+                  mediaIds,
+                  'delete'
+                );
+                await loadStatsAndTags();
+                return count;
+              }}
+              onOpenOffloadQueue={() => {
+                setSection('offload_queue');
+                setActiveTagId(null);
+              }}
             />
           ) : section === 'batches' ? (
             <ChangeBatchesView
@@ -1387,6 +1497,8 @@ export function App() {
               key={activeVault.id}
               vault={activeVault}
               spotCheckSampleLimit={settings.spotCheckSampleLimit}
+              initialTab={initialVerifyTab}
+              onConsumeInitialTab={() => setInitialVerifyTab(null)}
               onRebuildIndex={() => void handleStartScan(true)}
               onDatabaseImported={async () => {
                 await loadVaults();
@@ -1398,45 +1510,53 @@ export function App() {
 
         {/* Floating Scan Progress / Result Toast (top-right, below toolbar so controls are never blocked) */}
         {activeVault && scanProgress.phase !== 'idle' && scanProgress.message && (
-          <div className="glass-modal fixed top-[72px] right-5 z-40 flex max-w-xl items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-[12px] text-slate-700">
-            {isScanning ? (
-              <RefreshCw className="accent-text h-3.5 w-3.5 shrink-0 animate-spin" />
-            ) : (
-              <Check className="accent-text h-3.5 w-3.5 shrink-0" />
-            )}
-            <span className="leading-snug">
-              {scanProgress.message}
-              {scanProgress.phase === 'completed' &&
-                (scanProgress.addedFiles > 0 || scanProgress.updatedFiles > 0 || stats.unbackedUpCount > 0) && (
-                  <span className="text-slate-500">
-                    {' '}· 锁定保险库后可前往「网盘上传批次」生成上传清单
+          <div className="glass-modal fixed top-[72px] right-5 z-40 flex max-w-md items-center gap-3 rounded-2xl border border-slate-900/8 px-4 py-3 text-[12px] text-slate-700 shadow-lg">
+            <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-slate-900/[0.06] text-slate-700">
+              {isScanning ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Check className="h-3.5 w-3.5" />
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 font-medium leading-snug text-slate-900">
+                <span className="truncate">{scanProgress.message}</span>
+                {isScanning && scanProgress.totalFiles > 0 && (
+                  <span className="shrink-0 rounded-md bg-slate-900/[0.06] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-slate-700">
+                    {scanProgress.processedFiles}/{scanProgress.totalFiles}
                   </span>
                 )}
-            </span>
-            {isScanning && scanProgress.totalFiles > 0 && (
-              <span className="accent-text shrink-0 font-mono text-[11px] font-semibold">
-                {scanProgress.processedFiles}/{scanProgress.totalFiles}
-              </span>
-            )}
-            {isScanning ? (
+              </div>
+              {scanProgress.phase === 'completed' &&
+                (scanProgress.addedFiles > 0 ||
+                  scanProgress.updatedFiles > 0 ||
+                  stats.unbackedUpCount > 0) && (
+                  <div className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                    {renderHighlightedGuideText(
+                      '锁定保险库后可前往「网盘上传批次」生成上传清单'
+                    )}
+                  </div>
+                )}
+            </div>
+            {isScanning && showPauseBtn ? (
               <button
                 type="button"
                 onClick={() => void handlePauseScan()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/25"
+                className="btn-base btn-secondary h-6 shrink-0 px-2 text-[11px]"
               >
                 <Pause className="h-3 w-3" />
                 暂停
               </button>
-            ) : (
+            ) : !isScanning ? (
               <button
                 type="button"
                 onClick={() => setScanProgress(IDLE_PROGRESS(activeVault.id))}
                 title="关闭提示"
-                className="shrink-0 rounded-md p-0.5 text-slate-400 hover:bg-slate-900/6 hover:text-slate-700"
+                className="shrink-0 rounded-lg p-1 text-slate-400 transition-colors hover:bg-slate-900/6 hover:text-slate-700"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
-            )}
+            ) : null}
           </div>
         )}
       </div>

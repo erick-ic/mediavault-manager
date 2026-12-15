@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Cloud,
   CloudDownload,
   Copy,
   Eye,
@@ -17,6 +18,7 @@ import {
   Image as ImageIcon,
   Images,
   KeyRound,
+  Layers,
   Lock,
   Pause,
   RefreshCw,
@@ -26,6 +28,7 @@ import {
 } from 'lucide-react';
 import type { MediaItem, VaultStats, VaultWithStatus } from '@shared/types';
 import { formatBytes, formatDateTime, formatDuration } from '../utils/format';
+import { renderHighlightedGuideText } from '../utils/highlightUiRefs';
 
 interface DashboardViewProps {
   vault: VaultWithStatus;
@@ -40,6 +43,8 @@ interface DashboardViewProps {
   onOpenMediaItem: (mediaId: string) => void;
   onOpenDuplicates: () => void;
   onOpenBatches: () => void;
+  onOpenCloudArchived: () => void;
+  onOpenOffloadQueue: () => void;
   onRevealCipher: () => void;
 }
 
@@ -56,10 +61,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenMediaItem,
   onOpenDuplicates,
   onOpenBatches,
+  onOpenCloudArchived,
+  onOpenOffloadQueue,
   onRevealCipher
 }) => {
   const isUnlocked = vault.lockState === 'unlocked';
-  const [guideTab, setGuideTab] = useState<'backup' | 'quickRestore' | 'download' | 'restore'>('backup');
+  const [exportingManifest, setExportingManifest] = useState(false);
+  const [manifestFeedback, setManifestFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    filePath?: string;
+  } | null>(null);
+  const [guideTab, setGuideTab] = useState<
+    'backup' | 'archiveDelete' | 'dailyVerify' | 'download' | 'quickRestore' | 'restore'
+  >('backup');
   const [showGuides, setShowGuides] = useState(false);
   const [recentPreviewVisible, setRecentPreviewVisible] = useState<boolean>(() => {
     try {
@@ -118,12 +133,54 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         }
       ]
     },
-    quickRestore: {
-      title: '本地误删单个文件 → 本机原位快速恢复',
+    archiveDelete: {
+      title: '解锁态只读入队 → 核对缩略图 → 锁定态一键执行归档或彻底删除',
       steps: [
         {
-          title: '1. 勾选缺失文件看清单',
-          desc: '在左侧「缺失文件」勾选需恢复项，点「查看路径清单」逐条或一键复制密文名去百度网盘下载。'
+          title: '1. 解锁态只读挑文件入队',
+          desc: '在「全部媒体」或「重复文件」中（推荐只读解锁），将已确认上传的文件点「加入归档队列」，或将不再需要的文件加入「待彻底删除」队列，全程零写入加密卷。'
+        },
+        {
+          title: '2. 「待执行队列」核对缩略图',
+          desc: '打开左侧「密文与恢复 → 待执行队列」，逐项核对缩略图、原文件名、任务标签（云端归档 / 彻底删除）与预计释放空间，可随时移出调整。'
+        },
+        {
+          title: '3. 锁定后一键安全执行',
+          desc: '在 Cryptomator 中锁定保险库进入静止态，在「待执行队列」点「确认执行队列」：系统校验 SHA-256 后安全删除对应本地 .c9r，并自动更新「确定保存文件清单」。'
+        },
+        {
+          title: '4. 归档随时取回 / 删除同步云端',
+          desc: '已归档文件保留在「已归档」与确定保存清单中，后续上传不会误报删除，随时可下回原位恢复；彻底删除项已移出清单，可在「网盘上传批次」生成新批次同步清理网盘。'
+        }
+      ]
+    },
+    dailyVerify: {
+      title: '上传后 5 秒对账 → 骨架冷备 → 每月 1 分钟云端抽检',
+      steps: [
+        {
+          title: '1. 每次上传后：5 秒属性对账',
+          desc: '在「网盘上传批次」对照「属性对账卡」核对百度网盘根目录文件总数与总大小；若出现红色关键元数据提醒，确保上传时选了「覆盖原文件」。'
+        },
+        {
+          title: '2. 目录变动后：导出骨架急救包',
+          desc: '进入「恢复与校验中心 → 密文完整性核对」点「导出骨架急救包」，将仅几 MB 的 .mvskeleton 存一份到 U 盘或第二网盘，彻底兜底防全盘失联。'
+        },
+        {
+          title: '3. 每隔 1~2 个月：1 分钟云端抽检',
+          desc: '打开「恢复与校验中心 → 网盘云端抽检」，复制 3~6 个文件名粘贴到百度网盘顶部搜索框下载到临时目录，点「选择下载文件立即校验」即可，验完删掉临时目录。'
+        },
+        {
+          title: '4. 定期体检：防冲突与静默损坏',
+          desc: '在「密文完整性核对」点「体检本地密文结构」排查 (1) 冲突副本与截断文件；解锁后可点「媒体可读性抽查」做全内容 SHA-256 分块真校验。'
+        }
+      ]
+    },
+    quickRestore: {
+      title: '本地误删或已归档文件 → 本机原位快速恢复',
+      steps: [
+        {
+          title: '1. 勾选文件生成下载清单',
+          desc: '在左侧「缺失文件」或「已归档」勾选需取回项，点「云盘下载清单」逐条或一键复制密文路径去百度网盘下载。'
         },
         {
           title: '2. 锁定 Cryptomator',
@@ -131,11 +188,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         },
         {
           title: '3. 一键自动归位密文',
-          desc: '进入「恢复与校验中心 → 本机快速恢复」选择刚下载的 .c9r 文件或文件夹，应用自动校验 SHA-256 并精准放回原目录。'
+          desc: '进入「恢复与校验中心 → 本机快速恢复」选择刚下载的 .c9r 文件或文件夹，应用自动校验 SHA-256 并精准放回原目录，同时自动恢复为本地活跃状态。'
         },
         {
-          title: '4. 重新解锁并刷新图库',
-          desc: '解锁 Cryptomator 后文件即原样恢复，点击「刷新图库索引」即可自动归回正常图库。'
+          title: '4. 重新解锁即可浏览',
+          desc: '解锁 Cryptomator 后原文件即恢复可读，必要时点击「刷新图库索引」同步最新状态。'
         }
       ]
     },
@@ -518,6 +575,125 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </section>
       </div>
 
+      {/* ==================== 2.5 CLOUD ARCHIVE & AUTHORITATIVE RETAINED MANIFEST ==================== */}
+      <section className="glass-panel rounded-2xl p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-900/[0.06] text-slate-600">
+              <Cloud className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-[13.5px] font-semibold text-slate-900">
+                冷热分层与确定保存文件清单
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                自动持久化包含「本地活跃 + 云端归档 + 待取回缺失」的权威清单，严格排除已彻底删除项
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenOffloadQueue}
+              className="btn-base btn-secondary text-[12px]"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              待执行队列 ({stats.offloadQueueCount})
+            </button>
+            <button
+              type="button"
+              onClick={onOpenCloudArchived}
+              className="btn-base btn-secondary text-[12px]"
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              已归档 ({stats.cloudArchivedCount})
+            </button>
+            <button
+              type="button"
+              disabled={exportingManifest}
+              onClick={async () => {
+                setExportingManifest(true);
+                setManifestFeedback(null);
+                try {
+                  const exportedPath = await window.mediaVault.exportRetainedManifest(vault.id);
+                  if (exportedPath) {
+                    setManifestFeedback({
+                      type: 'success',
+                      text: '已导出零明文「确定保存文件清单」(.json)',
+                      filePath: exportedPath
+                    });
+                  }
+                } catch (err) {
+                  setManifestFeedback({
+                    type: 'error',
+                    text: err instanceof Error ? err.message : '导出确定保存清单失败'
+                  });
+                } finally {
+                  setExportingManifest(false);
+                }
+              }}
+              className="btn-base btn-secondary text-[12px]"
+            >
+              <CloudDownload className="h-3.5 w-3.5" />
+              {exportingManifest ? '导出中...' : '导出确定保存清单'}
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-3.5 grid grid-cols-3 gap-2.5">
+          <div className="rounded-xl border border-slate-900/6 bg-white/55 px-3 py-2.5">
+            <div className="text-[11px] text-slate-500">本机活跃占用</div>
+            <div className="mt-0.5 font-mono text-[15px] font-bold text-slate-900">
+              {formatBytes(stats.localActiveBytes)}
+            </div>
+            <div className="mt-0.5 text-[10.5px] text-slate-500">{stats.localActiveCount} 项本地原件</div>
+          </div>
+          <div className="rounded-xl border border-slate-900/6 bg-white/55 px-3 py-2.5">
+            <div className="text-[11px] text-slate-500">云端归档（已释放本机）</div>
+            <div className="mt-0.5 font-mono text-[15px] font-bold text-slate-900">
+              {formatBytes(stats.cloudArchivedBytes)}
+            </div>
+            <div className="mt-0.5 text-[10.5px] text-slate-500">
+              {stats.cloudArchivedCount} 项 · 随时可从网盘下回
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-900/6 bg-white/55 px-3 py-2.5">
+            <div className="text-[11px] text-slate-500">确定保存资产总计</div>
+            <div className="mt-0.5 font-mono text-[15px] font-bold text-slate-900">
+              {formatBytes(stats.totalBytes)}
+            </div>
+            <div className="mt-0.5 text-[10.5px] text-slate-500">
+              {stats.totalCount + stats.missingCount} 项保留（不含彻底删除）
+            </div>
+          </div>
+        </div>
+
+        {manifestFeedback && (
+          <div
+            className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11.5px] font-medium ${
+              manifestFeedback.type === 'success'
+                ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-700'
+                : 'border-red-500/25 bg-red-500/10 text-red-700'
+            }`}
+          >
+            <span>{manifestFeedback.text}</span>
+            {manifestFeedback.filePath && (
+              <button
+                type="button"
+                onClick={() =>
+                  void window.mediaVault.revealExportedFileInFinder(manifestFeedback.filePath!)
+                }
+                className="btn-base btn-secondary h-6 px-2 text-[11px]"
+              >
+                <FolderOpen className="h-3 w-3" />
+                在 Finder 中显示
+              </button>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* ==================== 3. VISUAL RECENT MEDIA STRIP (OR PRIVACY SHIELD WHEN LOCKED) ==================== */}
       {isUnlocked ? (
         recentItems.length > 0 && (
@@ -598,6 +774,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <EyeOff className="h-4 w-4 text-white/75 drop-shadow-xs" />
                     </div>
                   )}
+                  {recentPreviewVisible && item.storageTier === 'cloud_archived' && (
+                    <span className="absolute left-1 top-1 inline-flex items-center gap-0.5 rounded bg-black/70 px-1 py-0.5 text-[9px] font-medium text-white">
+                      <Cloud className="h-2.5 w-2.5" />
+                      已归档
+                    </span>
+                  )}
                   {recentPreviewVisible && item.mediaType === 'video' && (
                     <span className="absolute bottom-1 right-1 rounded bg-black/65 px-1 py-0.5 font-mono text-[9px] text-white">
                       {formatDuration(item.durationSec)}
@@ -619,7 +801,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 隐私防窥盾已激活 · 媒体预览与内存缓存已清空
               </h2>
               <p className="mt-0.5 text-[12px] text-slate-500">
-                当前处于安全静止态，可直接进入「网盘上传批次」生成上传清单或「恢复与校验中心」自动归位密文；解锁 Cryptomator 后自动恢复媒体速览。
+                {renderHighlightedGuideText(
+                  '当前处于安全静止态，可直接进入「待执行队列」执行归档/删除、「网盘上传批次」生成上传清单或「恢复与校验中心」自动归位密文；解锁 Cryptomator 后自动恢复媒体速览。'
+                )}
               </p>
             </div>
           </div>
@@ -659,13 +843,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setGuideTab('dailyVerify')}
+                className={`btn-base h-7 px-2.5 text-[12px] ${
+                  guideTab === 'dailyVerify' ? 'btn-primary' : 'btn-secondary'
+                }`}
+              >
+                <Cloud className="h-3.5 w-3.5" />
+                极简日常检验流程
+              </button>
+              <button
+                type="button"
+                onClick={() => setGuideTab('archiveDelete')}
+                className={`btn-base h-7 px-2.5 text-[12px] ${
+                  guideTab === 'archiveDelete' ? 'btn-primary' : 'btn-secondary'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                归档释放与彻底删除
+              </button>
+              <button
+                type="button"
                 onClick={() => setGuideTab('quickRestore')}
                 className={`btn-base h-7 px-2.5 text-[12px] ${
                   guideTab === 'quickRestore' ? 'btn-primary' : 'btn-secondary'
                 }`}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                本地误删快速恢复
+                误删 / 归档快速恢复
               </button>
               <button
                 type="button"
@@ -688,6 +892,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 恢复校验与换机
               </button>
             </div>
+
+            {guideTab === 'archiveDelete' && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-xl border border-slate-900/6 bg-white/50 px-3.5 py-2 text-[11px] text-slate-600">
+                <span className="font-semibold text-slate-700">核心区别：</span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-slate-900/[0.07] px-2 py-0.5 font-medium text-slate-700">
+                  云端归档：仅释放本地 .c9r · 保留云端与确定保存清单 · 随时可取回
+                </span>
+                <span className="text-slate-400">·</span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-red-500/12 px-2 py-0.5 font-medium text-red-700">
+                  彻底删除：删本地 .c9r · 移出确定保存清单 · 下次批次提示同步删云端
+                </span>
+              </div>
+            )}
+
+            {guideTab === 'dailyVerify' && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-xl border border-slate-900/6 bg-white/50 px-3.5 py-2 text-[11px] text-slate-600">
+                <span className="font-semibold text-slate-700">建议节奏：</span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-700">
+                  每次上传后 5 秒（属性对账）
+                </span>
+                <span className="text-slate-400">·</span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-2 py-0.5 font-medium text-sky-700">
+                  大目录变动后 10 秒（导骨架包）
+                </span>
+                <span className="text-slate-400">·</span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-purple-500/12 px-2 py-0.5 font-medium text-purple-700">
+                  每 1~2 个月 1 分钟（云端抽检）
+                </span>
+              </div>
+            )}
 
             {guideTab === 'backup' && (
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-xl border border-slate-900/6 bg-white/50 px-3.5 py-2 text-[11px] text-slate-600">
@@ -716,7 +950,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   className="rounded-xl border border-slate-900/6 bg-white/60 p-3.5"
                 >
                   <div className="text-[12px] font-semibold text-slate-900">{step.title}</div>
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600">{step.desc}</p>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600">
+                    {renderHighlightedGuideText(step.desc)}
+                  </p>
                 </div>
               ))}
             </div>

@@ -1,12 +1,16 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  BatchDownloadGuideItem,
+  BatchOnDemandDownloadGuide,
   CipherMatchConfidence,
   MappingSyncResult,
   OnDemandDownloadGuide
 } from '../../../shared/types';
 import { safeLog } from '../security/logger';
 import type { VaultDatabase } from '../storage/database';
+import { inspectVaultStatus } from '../vault/vaultManager';
+import { isCriticalCipherMeta } from './cipherMeta';
 import { shouldIgnoreEntry } from './mediaProcessor';
 
 // Cryptomator Vault Format 8 (AES-GCM, default since Cryptomator 1.6+)
@@ -63,15 +67,7 @@ function isMediaCipherCandidate(relPath: string, fileSize: number): boolean {
 }
 
 function isRequiredVaultMeta(relPath: string): boolean {
-  const base = path.posix.basename(relPath);
-  return (
-    base === 'vault.cryptomator' ||
-    base === 'masterkey.cryptomator' ||
-    base === 'dir.c9r' ||
-    base === 'dirid.c9r' ||
-    base === 'name.c9s' ||
-    base.endsWith('.cryptomator')
-  );
+  return isCriticalCipherMeta(relPath);
 }
 
 /**
@@ -276,7 +272,119 @@ export async function syncVaultCipherMappingsFast(
 
   const files: CipherFileCandidate[] = [];
   await walkCipherSizes(vault.cipherRootPath, vault.cipherRootPath, files);
-  return matchAndSaveCipherMappings(db, vaultId, files);
+  const result = matchAndSaveCipherMappings(db, vaultId, files);
+
+  // Opportunistically identify macOS hidden system noise (.DS_Store / ._*) cipher paths when unlocked (strictly read-only)
+  try {
+    await detectAndSaveSystemNoiseCiphers(db, vaultId, files);
+  } catch {
+    // non-fatal
+  }
+
+  return result;
+}
+
+/**
+ * Strictly read-only detection of macOS hidden system files (.DS_Store / ._*) inside an unlocked mount,
+ * matching their exact Cryptomator ciphertext sizes against unmapped `.c9r` files so future
+ * integrity checks and batch scans won't falsely alarm on benign Finder cache rewrites.
+ */
+export async function detectAndSaveSystemNoiseCiphers(
+  db: VaultDatabase,
+  vaultId: string,
+  preScannedCiphers?: CipherFileCandidate[]
+): Promise<number> {
+  const vault = db.getVault(vaultId);
+  if (!vault || inspectVaultStatus(vault).lockState !== 'unlocked') return 0;
+
+  const noiseFiles: Array<{ fileSize: number; mtimeMs: number; kind: 'ds_store' | 'apple_double' }> =
+    [];
+  await walkSystemNoisePlainFiles(vault.mountPointPath, noiseFiles);
+  if (noiseFiles.length === 0) return 0;
+
+  let cipherFiles = preScannedCiphers;
+  if (!cipherFiles) {
+    cipherFiles = [];
+    await walkCipherSizes(vault.cipherRootPath, vault.cipherRootPath, cipherFiles);
+  }
+
+  // Exclude all cipher paths mapped to real media files or critical Cryptomator metadata
+  const mappedCipherPaths = new Set(db.getCipherToPlainNameMap(vaultId).keys());
+  const candidatesBySize = new Map<number, CipherFileCandidate[]>();
+  for (const cf of cipherFiles) {
+    if (!isMediaCipherCandidate(cf.cipherRelPath, cf.fileSize)) continue;
+    if (isCriticalCipherMeta(cf.cipherRelPath)) continue;
+    if (mappedCipherPaths.has(cf.cipherRelPath)) continue;
+    const list = candidatesBySize.get(cf.fileSize) ?? [];
+    list.push(cf);
+    candidatesBySize.set(cf.fileSize, list);
+  }
+
+  const detected: Array<{ cipherRelPath: string; noiseKind: 'ds_store' | 'apple_double' }> = [];
+  const usedPaths = new Set<string>();
+
+  for (const nf of noiseFiles) {
+    const exp8 = expectedCryptomatorCipherSize(nf.fileSize);
+    const exp7 = expectedCryptomatorLegacyCipherSize(nf.fileSize);
+    const pool = (candidatesBySize.get(exp8) ?? candidatesBySize.get(exp7) ?? []).filter(
+      (c) => !usedPaths.has(c.cipherRelPath)
+    );
+    if (pool.length === 0) continue;
+
+    // Pick closest mtime candidate
+    let best = pool[0];
+    let bestDelta = Math.abs(best.mtimeMs - nf.mtimeMs);
+    for (let i = 1; i < pool.length; i++) {
+      const delta = Math.abs(pool[i].mtimeMs - nf.mtimeMs);
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        best = pool[i];
+      }
+    }
+    usedPaths.add(best.cipherRelPath);
+    detected.push({ cipherRelPath: best.cipherRelPath, noiseKind: nf.kind });
+  }
+
+  if (detected.length > 0) {
+    db.upsertSystemNoiseCiphers(vaultId, detected);
+    safeLog.info('CipherMatcher', 'Identified macOS system noise cipher files (.DS_Store / ._*)', {
+      vaultId,
+      detectedCount: detected.length
+    });
+  }
+  return detected.length;
+}
+
+async function walkSystemNoisePlainFiles(
+  currentDir: string,
+  out: Array<{ fileSize: number; mtimeMs: number; kind: 'ds_store' | 'apple_double' }>
+): Promise<void> {
+  let entries;
+  try {
+    entries = await fs.readdir(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const fullPath = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      if (shouldIgnoreEntry(entry.name)) continue;
+      await walkSystemNoisePlainFiles(fullPath, out);
+    } else if (entry.isFile()) {
+      if (entry.name === '.DS_Store' || entry.name.startsWith('._')) {
+        try {
+          const stat = await fs.stat(fullPath);
+          out.push({
+            fileSize: stat.size,
+            mtimeMs: Math.floor(stat.mtimeMs),
+            kind: entry.name === '.DS_Store' ? 'ds_store' : 'apple_double'
+          });
+        } catch {
+          // ignore transient unreadable file
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -344,6 +452,106 @@ export async function buildOnDemandDownloadGuide(
     confidence: item.cipherMapping.confidence,
     candidateCount: item.cipherMapping.candidateCount,
     requiredMetaPaths: metaPaths,
+    copyableText: lines.join('\n')
+  };
+}
+
+/**
+ * Builds a batch on-demand download guide for multiple cloud-archived or missing media files
+ * (defaults to all cloud-archived + missing items in the vault when `mediaIds` is omitted).
+ * After downloading the listed `.c9r` files from Baidu Netdisk, users can drop them into
+ * "本机快速恢复" (autoPlaceDownloadedCipherFiles) to verify SHA-256 and restore them locally.
+ */
+export async function buildBatchOnDemandDownloadGuide(
+  db: VaultDatabase,
+  vaultId: string,
+  mediaIds?: string[]
+): Promise<BatchOnDemandDownloadGuide> {
+  const vault = db.getVault(vaultId);
+  if (!vault) throw new Error('保险库不存在');
+
+  const targetIds =
+    mediaIds && mediaIds.length > 0
+      ? Array.from(new Set(mediaIds))
+      : db.listCloudOrMissingMediaIds(vaultId);
+
+  const metaPathsSet = new Set<string>();
+  const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
+  if (latestSnap) {
+    const entries = db.getSnapshotEntriesMap(latestSnap.id);
+    for (const relPath of entries.keys()) {
+      if (isRequiredVaultMeta(relPath)) {
+        metaPathsSet.add(relPath);
+      }
+    }
+  } else {
+    const scanned: CipherFileCandidate[] = [];
+    await walkCipherSizes(vault.cipherRootPath, vault.cipherRootPath, scanned);
+    for (const f of scanned) {
+      if (isRequiredVaultMeta(f.cipherRelPath)) {
+        metaPathsSet.add(f.cipherRelPath);
+      }
+    }
+  }
+
+  const items: BatchDownloadGuideItem[] = [];
+  let unresolvableCount = 0;
+  let totalCipherBytes = 0;
+
+  for (const id of targetIds) {
+    const media = db.getMediaById(id);
+    if (!media || media.vaultId !== vaultId || media.lifecycleState === 'deleted') continue;
+    if (!media.cipherMapping) {
+      unresolvableCount += 1;
+      continue;
+    }
+
+    const targetPath = media.cipherMapping.cipherRelPath;
+    if (path.posix.basename(targetPath) === 'contents.c9r') {
+      metaPathsSet.add(path.posix.join(path.posix.dirname(targetPath), 'name.c9s'));
+    }
+
+    totalCipherBytes += media.cipherMapping.cipherFileSize;
+    items.push({
+      mediaId: media.id,
+      mediaFileName: media.fileName,
+      storageTier: media.storageTier,
+      lifecycleState: media.lifecycleState,
+      targetCipherPath: targetPath,
+      targetCipherSize: media.cipherMapping.cipherFileSize,
+      cipherSha256: media.cipherMapping.cipherSha256,
+      confidence: media.cipherMapping.confidence
+    });
+  }
+
+  const requiredMetaPaths = Array.from(metaPathsSet).sort();
+
+  const lines: string[] = [
+    `# 云盘批量取回清单（共 ${items.length} 个密文文件，总计 ${totalCipherBytes} bytes）`,
+    ``,
+    `1. 从百度网盘下载以下【目标密文文件】（下载后任意存放到一个临时文件夹即可）：`,
+    ...items.map(
+      (it, idx) =>
+        `   ${idx + 1}. ${it.targetCipherPath} (${it.targetCipherSize} bytes)${
+          it.cipherSha256 ? ` [SHA-256: ${it.cipherSha256.slice(0, 12)}…]` : ''
+        }`
+    ),
+    ``,
+    `2. 归位方式（推荐）：`,
+    `   - 锁定保险库后，在 MediaVault「恢复与校验中心 → 本机快速恢复」中直接选中下载好的 .c9r 文件或文件夹；`,
+    `   - 软件会自动校验 SHA-256 并精准放回原始子目录，同时将状态自动恢复为「本地活跃」。`,
+    ``,
+    `3. 如需在异地独立恢复（非本机原库），请同时下载以下【必备保险库骨架元数据】：`,
+    ...requiredMetaPaths.map((p) => `   - ${p}`)
+  ];
+
+  return {
+    totalRequested: targetIds.length,
+    resolvableCount: items.length,
+    unresolvableCount,
+    totalCipherBytes,
+    items,
+    requiredMetaPaths,
     copyableText: lines.join('\n')
   };
 }

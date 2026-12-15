@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Download,
   FileKey2,
   FileWarning,
@@ -59,6 +61,18 @@ const DIFF_BADGE: Record<CipherDiffType, { label: string; className: string }> =
   deleted: { label: '删除', className: 'bg-red-50 text-red-700' }
 };
 
+function formatNetdiskSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let val = bytes / 1024;
+  let unitIdx = 0;
+  while (val >= 1024 && unitIdx < units.length - 1) {
+    val /= 1024;
+    unitIdx += 1;
+  }
+  return `${val.toFixed(2)}${units[unitIdx]}`;
+}
+
 export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
   vault,
   onBatchesChanged,
@@ -85,6 +99,14 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
   const [noteInput, setNoteInput] = useState('');
   const [activeTab, setActiveTab] = useState<'cipher' | 'plain'>('cipher');
   const [diffFilter, setDiffFilter] = useState<'all' | CipherDiffType>('all');
+  const [showNonDFiles, setShowNonDFiles] = useState(false);
+  const [copiedDiffKey, setCopiedDiffKey] = useState<string | null>(null);
+
+  const handleCopyDiffText = async (text: string, key: string) => {
+    await navigator.clipboard.writeText(text);
+    setCopiedDiffKey(key);
+    setTimeout(() => setCopiedDiffKey((prev) => (prev === key ? null : prev)), 1800);
+  };
 
   const isLocked = vault.lockState !== 'unlocked';
   const linkedMedia = detail && !detail.linkedMediaHiddenBecauseLocked ? detail.linkedMedia : [];
@@ -475,8 +497,166 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                   </div>
                 </div>
 
+                {detail.batch.status === 'pending_upload' &&
+                  detail.cipherDiffs.some(
+                    (d) => d.isCriticalMeta && (d.diffType === 'added' || d.diffType === 'modified')
+                  ) && (
+                    <div className="mt-3 flex items-start gap-2 rounded-xl border border-red-200/80 bg-red-50/70 px-3 py-2 text-[11px] text-red-800">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+                      <span>
+                        <strong>关键元数据变更提醒：</strong>本批次包含{' '}
+                        <code className="font-mono">.cryptomator / dir.c9r / dirid.c9r / name.c9s</code>{' '}
+                        变动。通过百度网盘手动上传时，若提示同名文件请务必选择<strong>「覆盖原文件」</strong>，切勿保留副本（如 <code className="font-mono">dir (1).c9r</code>）。
+                      </span>
+                    </div>
+                  )}
+
+                {detail.snapshotSummary && (
+                  <div className="mt-3 space-y-2 rounded-xl border border-slate-200/75 bg-slate-50/75 px-3.5 py-2.5 text-[11px] text-slate-600">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-slate-700">
+                        百度网盘「详细信息」1:1 快速对账：
+                      </span>
+                      {detail.snapshotSummary.nonDFiles.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowNonDFiles((v) => !v)}
+                          className="text-[11px] font-medium text-slate-500 underline underline-offset-2 hover:text-slate-800"
+                        >
+                          {showNonDFiles
+                            ? '收起非 d/ 目录文件'
+                            : `查看非 d/ 目录文件 (${detail.snapshotSummary.nonDFiles.length})`}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]">
+                      <span>
+                        大小：
+                        <strong className="text-slate-900">
+                          {formatNetdiskSize(detail.snapshotSummary.totalBytes)}
+                        </strong>
+                        <span className="ml-1 text-slate-500">
+                          ({detail.snapshotSummary.totalBytes} 字节)
+                        </span>
+                      </span>
+                      <span className="text-slate-300">|</span>
+                      <span>
+                        包含：
+                        <strong className="text-slate-900">
+                          {detail.snapshotSummary.totalFiles}个文件、{detail.snapshotSummary.folderCount}个文件夹
+                        </strong>
+                      </span>
+                      <span className="text-slate-300">|</span>
+                      <span className="text-slate-500">
+                        d/ 目录：{detail.snapshotSummary.dFolderFiles}个文件、
+                        {detail.snapshotSummary.dFolderFolders}个文件夹
+                      </span>
+                    </div>
+                    {showNonDFiles && detail.snapshotSummary.nonDFiles.length > 0 && (
+                      <div className="rounded-lg border border-slate-200/70 bg-white/80 p-2.5">
+                        <div className="mb-2 text-[10.5px] text-slate-500">
+                          以下 {detail.snapshotSummary.nonDFiles.length} 个文件位于{' '}
+                          <code className="font-mono">d/</code> 之外（若百度网盘文件数略少，可优先核对以下文件是否被过滤或未上传）：
+                        </div>
+                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                          {detail.snapshotSummary.nonDFiles.map((f) => {
+                            const trimmedName = f.cipherRelPath.replace(/\r$/, '');
+                            const isCore =
+                              trimmedName === 'vault.cryptomator' ||
+                              trimmedName === 'masterkey.cryptomator';
+                            const isBkup = trimmedName.endsWith('.bkup');
+                            const isMacIcon = trimmedName === 'Icon' || f.cipherRelPath === 'Icon\r';
+                            return (
+                              <div
+                                key={f.cipherRelPath}
+                                className="flex items-center justify-between gap-2 rounded-md border border-slate-200/60 bg-slate-50/70 px-2.5 py-1.5"
+                              >
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span
+                                    className="truncate font-mono text-[11px] text-slate-800"
+                                    title={trimmedName}
+                                  >
+                                    {trimmedName}
+                                  </span>
+                                  {isCore ? (
+                                    <span className="shrink-0 rounded bg-purple-100 px-1.5 py-0.5 text-[9.5px] font-medium text-purple-700">
+                                      核心必传
+                                    </span>
+                                  ) : isMacIcon ? (
+                                    <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-800">
+                                      macOS 图标
+                                    </span>
+                                  ) : isBkup ? (
+                                    <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 text-[9.5px] text-slate-600">
+                                      备份
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <span className="shrink-0 font-mono text-[10.5px] text-slate-400">
+                                  {f.fileSize} B
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {detail.batch.status === 'pending_upload' && detail.batch.cipherDeletedCount > 0 && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-red-200/90 bg-red-50/75 px-3.5 py-2.5 text-xs text-red-800">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                      <div>
+                        <div className="font-semibold text-red-900">
+                          提醒：本批次包含 {detail.batch.cipherDeletedCount} 个删除密文，请同步在百度网盘中删除对应文件
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-relaxed text-red-800/85">
+                          彻底删除、清理重复文件，或重命名/移动文件均会产生旧密文删除记录（云端归档文件受保护，不会出现在此）。建议先点击下方「复制名」到百度网盘顶部搜索并删除，再确认本批次以保持云端与本地 1:1 一致。
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab('cipher');
+                          setDiffFilter('deleted');
+                        }}
+                        className="btn-base btn-secondary px-2.5 py-1 text-[11px]"
+                      >
+                        筛选删除项 ({detail.batch.cipherDeletedCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const names = detail.cipherDiffs
+                            .filter((d) => d.diffType === 'deleted')
+                            .map((d) => d.cipherRelPath.split('/').pop() ?? d.cipherRelPath)
+                            .join('\n');
+                          void handleCopyDiffText(names, 'all-deleted-names');
+                        }}
+                        className="btn-base btn-secondary px-2.5 py-1 text-[11px]"
+                      >
+                        {copiedDiffKey === 'all-deleted-names' ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-600" />
+                            已复制全部文件名
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            复制全部待删名
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {detail.batch.status === 'pending_upload' && (
-                  <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/75 p-3">
+                  <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/75 p-3">
                     <Clock className="h-4 w-4 shrink-0 text-amber-600" />
                     <input
                       type="text"
@@ -581,7 +761,7 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                                   </span>
                                 </td>
                                 <td className="max-w-md px-3 py-2 font-mono text-[11px] text-slate-800">
-                                  <div className="truncate">
+                                  <div className="truncate" title={d.cipherRelPath}>
                                     {d.cipherRelPath}
                                     {d.isCriticalMeta && (
                                       <span className="ml-2 rounded bg-purple-50 px-1.5 py-0.5 font-sans text-[10px] font-medium text-purple-700">
@@ -596,26 +776,72 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                                     </div>
                                   )}
                                 </td>
-                                <td className="px-3 py-2 text-slate-600">{formatBytes(d.fileSize)}</td>
-                                <td className="px-3 py-2 font-mono text-[10px] text-slate-400">
+                                <td className="whitespace-nowrap px-3 py-2 text-slate-600">
+                                  {formatBytes(d.fileSize)}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 font-mono text-[10px] text-slate-400">
                                   {d.cipherSha256 ? `${d.cipherSha256.slice(0, 12)}…` : '-'}
                                 </td>
-                                <td className="px-3 py-2 text-right">
-                                  {d.diffType !== 'deleted' && (
+                                <td className="whitespace-nowrap px-3 py-2 text-right">
+                                  <div className="inline-flex items-center justify-end gap-1.5">
                                     <button
                                       type="button"
+                                      title="复制密文文件名（直接粘贴到百度网盘顶部搜索框秒定位）"
+                                      onClick={() => {
+                                        const fileName =
+                                          d.cipherRelPath.split('/').pop() ?? d.cipherRelPath;
+                                        void handleCopyDiffText(fileName, `name:${d.id}`);
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-50"
+                                    >
+                                      {copiedDiffKey === `name:${d.id}` ? (
+                                        <>
+                                          <Check className="h-3 w-3 text-emerald-600" />
+                                          已复制
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-3 w-3" />
+                                          复制名
+                                        </>
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="复制完整密文相对路径"
                                       onClick={() =>
-                                        void window.mediaVault.revealCipherFileInFinder(
-                                          vault.id,
-                                          d.cipherRelPath
-                                        )
+                                        void handleCopyDiffText(d.cipherRelPath, `path:${d.id}`)
                                       }
                                       className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-50"
                                     >
-                                      <FolderSearch className="h-3 w-3" />
-                                      定位本地
+                                      {copiedDiffKey === `path:${d.id}` ? (
+                                        <>
+                                          <Check className="h-3 w-3 text-emerald-600" />
+                                          已复制
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-3 w-3" />
+                                          复制路径
+                                        </>
+                                      )}
                                     </button>
-                                  )}
+                                    {d.diffType !== 'deleted' && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void window.mediaVault.revealCipherFileInFinder(
+                                            vault.id,
+                                            d.cipherRelPath
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-50"
+                                      >
+                                        <FolderSearch className="h-3 w-3" />
+                                        定位本地
+                                      </button>
+                                    )}
+                                  </div>
                                 </td>
                               </tr>
                             );

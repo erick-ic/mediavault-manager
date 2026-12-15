@@ -4,7 +4,9 @@ import {
   ArrowLeft,
   ArrowUpNarrowWide,
   Check,
+  CheckSquare,
   ChevronRight,
+  Cloud,
   CloudDownload,
   Copy,
   Download,
@@ -15,6 +17,7 @@ import {
   FolderSearch,
   FolderTree,
   Image as ImageIcon,
+  Layers,
   LayoutGrid,
   Link2,
   List,
@@ -33,6 +36,7 @@ import type {
   MediaFilterCategory,
   MediaItem,
   MediaSortBy,
+  OffloadQueueAction,
   OnDemandDownloadGuide,
   SortOrder,
   StatusDotColors,
@@ -73,6 +77,13 @@ interface MediaLibraryViewProps {
   onCreateAndAttachTag: (mediaId: string, name: string) => Promise<void>;
   onSyncCipherMappings: () => Promise<MappingSyncResult>;
   onDismissMissing: (mediaIds: string[]) => Promise<void>;
+  offloadQueueActions: Record<string, OffloadQueueAction>;
+  onAddToOffloadQueue: (mediaIds: string[]) => Promise<void>;
+  onRemoveFromOffloadQueue: (mediaIds: string[]) => Promise<void>;
+  onOpenOffloadQueue: () => void;
+  onOpenQuickRestore: () => void;
+  onPermanentDeleteLocal: (mediaIds: string[]) => Promise<void>;
+  onPermanentDeleteCloudOrMissing: (mediaIds: string[]) => Promise<void>;
 }
 
 const CATEGORY_LABELS: Record<MediaFilterCategory, string> = {
@@ -82,6 +93,7 @@ const CATEGORY_LABELS: Record<MediaFilterCategory, string> = {
   favorites: '收藏',
   recent: '最近新增',
   unbacked_up: '待备份',
+  cloud_archived: '已归档',
   missing: '缺失文件'
 };
 
@@ -113,7 +125,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onSetMediaTags,
   onCreateAndAttachTag,
   onSyncCipherMappings,
-  onDismissMissing
+  onDismissMissing,
+  offloadQueueActions,
+  onAddToOffloadQueue,
+  onRemoveFromOffloadQueue,
+  onOpenOffloadQueue,
+  onOpenQuickRestore,
+  onPermanentDeleteLocal,
+  onPermanentDeleteCloudOrMissing
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [previewId, setPreviewId] = useState<string | null>(null);
@@ -127,12 +146,21 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [lockCheckFeedback, setLockCheckFeedback] = useState<string | null>(null);
   const [syncSpinning, setSyncSpinning] = useState(false);
   const [checkedMissingIds, setCheckedMissingIds] = useState<Set<string>>(new Set());
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [checkedMediaIds, setCheckedMediaIds] = useState<Set<string>>(new Set());
   const [showBatchDownloadModal, setShowBatchDownloadModal] = useState(false);
   const [browseMode, setBrowseMode] = useState<'folder' | 'flat'>('folder');
   const [currentFolder, setCurrentFolder] = useState<string>('');
   const [formatFilter, setFormatFilter] = useState<string>('all');
   const [pendingDismissIds, setPendingDismissIds] = useState<string[] | null>(null);
   const [dismissing, setDismissing] = useState(false);
+  const [pendingDeleteLocalIds, setPendingDeleteLocalIds] = useState<string[] | null>(null);
+  const [pendingDeleteCloudIds, setPendingDeleteCloudIds] = useState<string[] | null>(null);
+  const [deletingAction, setDeletingAction] = useState(false);
+  const [batchFeedback, setBatchFeedback] = useState<{
+    text: string;
+    showQueueLink?: boolean;
+  } | null>(null);
 
   useEscClose(Boolean(selectedId), () => setSelectedId(null));
   useEscClose(Boolean(downloadGuide), () => setDownloadGuide(null));
@@ -281,6 +309,15 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   };
 
   const isMissingView = category === 'missing' && !activeTag;
+  const isCloudArchivedView = category === 'cloud_archived' && !activeTag;
+  const isRecoverySelectionView = isMissingView || isCloudArchivedView;
+
+  useEffect(() => {
+    setCheckedMediaIds(new Set());
+    setCheckedMissingIds(new Set());
+    setMultiSelectMode(false);
+    setBatchFeedback(null);
+  }, [vault.id, category, activeTag?.id]);
 
   const toggleMissingCheck = (id: string) => {
     setCheckedMissingIds((prev) => {
@@ -291,11 +328,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     });
   };
 
+  const toggleMediaCheck = (id: string) => {
+    setCheckedMediaIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const batchTargetItems = useMemo(() => {
-    if (!isMissingView) return [];
+    if (!isRecoverySelectionView) return [];
     if (checkedMissingIds.size === 0) return items;
     return items.filter((i) => checkedMissingIds.has(i.id));
-  }, [isMissingView, checkedMissingIds, items]);
+  }, [isRecoverySelectionView, checkedMissingIds, items]);
 
   const handleManualCheckUnlock = async () => {
     setCheckingLock(true);
@@ -519,30 +565,169 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </button>
             )}
 
-            {isMissingView && items.length > 0 && (
-              <>
+            {!isRecoverySelectionView && visibleFiles.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMultiSelectMode((prev) => {
+                    if (prev) setCheckedMediaIds(new Set());
+                    return !prev;
+                  });
+                }}
+                className="btn-base btn-secondary"
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                {multiSelectMode ? '退出批量' : '批量管理'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Dedicated Batch Selection Bar (prevents top toolbar overflow & button hierarchy clash) */}
+        {!isRecoverySelectionView && multiSelectMode && visibleFiles.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-900/6 bg-white/55 px-5 py-2 text-[12px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium text-slate-700">
+                已选 <strong className="font-mono text-slate-900">{checkedMediaIds.size}</strong> /{' '}
+                <span className="font-mono">{visibleFiles.length}</span> 项
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (checkedMediaIds.size === visibleFiles.length) {
+                    setCheckedMediaIds(new Set());
+                  } else {
+                    setCheckedMediaIds(new Set(visibleFiles.map((i) => i.id)));
+                  }
+                }}
+                className="btn-base btn-secondary h-7 px-2.5 text-[11.5px]"
+              >
+                <Check className="h-3.5 w-3.5" />
+                {checkedMediaIds.size === visibleFiles.length ? '取消全选' : '全选当前'}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {Object.keys(offloadQueueActions).length > 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenOffloadQueue}
+                  className="btn-base btn-secondary h-7 px-2.5 text-[11.5px]"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  待执行队列 ({Object.keys(offloadQueueActions).length})
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={checkedMediaIds.size === 0}
+                onClick={async () => {
+                  const selected = visibleFiles.filter((f) => checkedMediaIds.has(f.id));
+                  const eligible = selected.filter(
+                    (f) =>
+                      f.lifecycleState === 'active' &&
+                      f.storageTier === 'local' &&
+                      f.backupState === 'backed_up_confirmed'
+                  );
+                  const skippedCount = selected.length - eligible.length;
+                  if (eligible.length > 0) {
+                    await onAddToOffloadQueue(eligible.map((f) => f.id));
+                    setCheckedMediaIds(new Set());
+                    setBatchFeedback({
+                      text:
+                        skippedCount > 0
+                          ? `已将 ${eligible.length} 项加入待执行队列（云端归档），自动跳过 ${skippedCount} 项未确认上传或已归档的文件。`
+                          : `已将 ${eligible.length} 项加入待执行队列（云端归档），锁定 Cryptomator 后可在队列中一键释放本地空间。`,
+                      showQueueLink: true
+                    });
+                  } else {
+                    setBatchFeedback({
+                      text: `所选 ${selected.length} 项均未确认上传至百度网盘（或已完成归档），暂不可加入归档队列。`,
+                      showQueueLink: false
+                    });
+                  }
+                }}
+                className="btn-base btn-primary h-7 px-3 text-[11.5px]"
+                title="加入待执行队列（云端归档），锁定后释放本地空间并保留云端原件"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                加入归档队列 ({checkedMediaIds.size})
+              </button>
+              <button
+                type="button"
+                disabled={checkedMediaIds.size === 0}
+                onClick={() => setPendingDeleteLocalIds(Array.from(checkedMediaIds))}
+                className="btn-base btn-secondary h-7 px-2.5 text-[11.5px] text-red-600"
+                title="加入待执行队列（彻底删除）：锁定后删除本地密文并移出确定保存清单"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                彻底删除 ({checkedMediaIds.size})
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Dedicated Recovery Selection Bar for Archived / Missing Views */}
+        {isRecoverySelectionView && items.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-900/6 bg-white/55 px-5 py-2 text-[12px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium text-slate-700">
+                已选 <strong className="font-mono text-slate-900">{checkedMissingIds.size}</strong> /{' '}
+                <span className="font-mono">{items.length}</span> 项
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (checkedMissingIds.size === items.length) {
+                    setCheckedMissingIds(new Set());
+                  } else {
+                    setCheckedMissingIds(new Set(items.map((i) => i.id)));
+                  }
+                }}
+                className="btn-base btn-secondary h-7 px-2.5 text-[11.5px]"
+              >
+                <Check className="h-3.5 w-3.5" />
+                {checkedMissingIds.size === items.length ? '取消全选' : '全选'}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowBatchDownloadModal(true)}
+                className="btn-base btn-primary h-7 px-3 text-[11.5px]"
+              >
+                <List className="h-3.5 w-3.5" />
+                云盘下载清单 ({checkedMissingIds.size > 0 ? checkedMissingIds.size : items.length})
+              </button>
+              <button
+                type="button"
+                onClick={onOpenQuickRestore}
+                title="从百度网盘下好 .c9r 并锁定保险库后，点此一键校验并归位至原目录"
+                className="btn-base btn-secondary h-7 px-2.5 text-[11.5px]"
+              >
+                <CloudDownload className="h-3.5 w-3.5" />
+                去本机快速恢复
+              </button>
+              {isCloudArchivedView ? (
                 <button
                   type="button"
                   onClick={() => {
-                    if (checkedMissingIds.size === items.length) {
-                      setCheckedMissingIds(new Set());
-                    } else {
-                      setCheckedMissingIds(new Set(items.map((i) => i.id)));
-                    }
+                    const ids =
+                      checkedMissingIds.size > 0
+                        ? Array.from(checkedMissingIds)
+                        : items.map((i) => i.id);
+                    setPendingDeleteCloudIds(ids);
                   }}
-                  className="btn-base btn-secondary"
+                  title="彻底删除：移出确定保存清单与归档保护，下次生成批次将提示去网盘删除对应密文"
+                  className="btn-base btn-secondary h-7 px-2.5 text-[11.5px] text-red-600"
                 >
-                  <Check className="h-3.5 w-3.5" />
-                  {checkedMissingIds.size === items.length ? '取消全选' : '全选'}
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {checkedMissingIds.size > 0
+                    ? `彻底删除已选 (${checkedMissingIds.size})`
+                    : '彻底删除全部归档'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setShowBatchDownloadModal(true)}
-                  className="btn-base btn-primary"
-                >
-                  <List className="h-3.5 w-3.5" />
-                  查看路径清单 ({checkedMissingIds.size > 0 ? checkedMissingIds.size : items.length})
-                </button>
+              ) : (
                 <button
                   type="button"
                   onClick={() => {
@@ -552,18 +737,45 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         : items.map((i) => i.id);
                     setPendingDismissIds(ids);
                   }}
-                  title="仅清除本应用内的缺失记录，不影响硬盘与云盘文件"
-                  className="btn-base btn-secondary text-red-600"
+                  title="彻底放弃该缺失记录并移出确定保存清单"
+                  className="btn-base btn-secondary h-7 px-2.5 text-[11.5px] text-red-600"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   {checkedMissingIds.size > 0
-                    ? `清除已选 (${checkedMissingIds.size})`
+                    ? `彻底删除记录 (${checkedMissingIds.size})`
                     : '清除全部已删记录'}
                 </button>
-              </>
-            )}
+              )}
+            </div>
           </div>
-        </div>
+        )}
+
+        {/* Batch Queue Feedback Banner */}
+        {batchFeedback && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-900/6 bg-slate-900/[0.03] px-5 py-2 text-[11.5px] text-slate-700">
+            <span>{batchFeedback.text}</span>
+            <div className="flex shrink-0 items-center gap-2">
+              {batchFeedback.showQueueLink && (
+                <button
+                  type="button"
+                  onClick={onOpenOffloadQueue}
+                  className="btn-base btn-secondary h-6 px-2.5 text-[11px]"
+                >
+                  前往待执行队列
+                  <ChevronRight className="h-3 w-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setBatchFeedback(null)}
+                title="关闭提示"
+                className="rounded-md p-1 text-slate-400 hover:bg-slate-900/6 hover:text-slate-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Folder Breadcrumb Bar (always reflects currentFolder independently of search/format/flat) */}
         {(currentFolder !== '' || (browseMode === 'folder' && hasAnySubfolder)) && (
@@ -784,7 +996,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                           src={`mv-thumb://${item.id}`}
                           alt={item.fileName}
                           loading="lazy"
-                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                          className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${
+                            item.storageTier === 'cloud_archived' ? 'opacity-80' : ''
+                          }`}
                         />
                       ) : (
                         <div className="flex h-full w-full items-center justify-center text-slate-300">
@@ -825,7 +1039,33 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         );
                       })()}
 
-                      {isMissingView ? (
+                      {item.storageTier === 'cloud_archived' ? (
+                        <span
+                          title="已归档至云端（本地空间已释放，保留在确定保存清单中）"
+                          className="absolute left-6 top-1.5 inline-flex items-center gap-0.5 rounded-md bg-black/70 px-1.5 py-0.5 text-[9.5px] font-medium text-white shadow-xs backdrop-blur-xs"
+                        >
+                          <Cloud className="h-2.5 w-2.5" />
+                          已归档
+                        </span>
+                      ) : offloadQueueActions[item.id] === 'delete' ? (
+                        <span
+                          title="已加入待执行队列（彻底删除）· 锁定后将在「待执行队列」永久删除"
+                          className="absolute left-6 top-1.5 inline-flex items-center gap-0.5 rounded-md bg-red-600/85 px-1.5 py-0.5 text-[9.5px] font-medium text-white shadow-xs backdrop-blur-xs"
+                        >
+                          <Trash2 className="h-2.5 w-2.5" />
+                          待删除
+                        </span>
+                      ) : offloadQueueActions[item.id] === 'offload' ? (
+                        <span
+                          title="已加入待执行队列（云端归档）· 锁定后将在「待执行队列」释放本地空间"
+                          className="absolute left-6 top-1.5 inline-flex items-center gap-0.5 rounded-md bg-black/70 px-1.5 py-0.5 text-[9.5px] font-medium text-white shadow-xs backdrop-blur-xs"
+                        >
+                          <Layers className="h-2.5 w-2.5" />
+                          待归档
+                        </span>
+                      ) : null}
+
+                      {isRecoverySelectionView ? (
                         <label
                           onClick={(e) => e.stopPropagation()}
                           className="absolute right-2 top-2 flex h-5 w-5 cursor-pointer items-center justify-center rounded-md bg-black/55 backdrop-blur-xs"
@@ -834,6 +1074,18 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             type="checkbox"
                             checked={checkedMissingIds.has(item.id)}
                             onChange={() => toggleMissingCheck(item.id)}
+                            className="h-3.5 w-3.5 cursor-pointer rounded"
+                          />
+                        </label>
+                      ) : multiSelectMode ? (
+                        <label
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-2 top-2 flex h-5 w-5 cursor-pointer items-center justify-center rounded-md bg-black/55 backdrop-blur-xs"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checkedMediaIds.has(item.id)}
+                            onChange={() => toggleMediaCheck(item.id)}
                             className="h-3.5 w-3.5 cursor-pointer rounded"
                           />
                         </label>
@@ -922,7 +1174,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             </button>
           </div>
 
-          <div className="mt-3 flex gap-2">
+          {selectedItem.storageTier === 'cloud_archived' && (
+            <div className="mt-2.5 flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-900/8 bg-slate-900/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-slate-700">
+              <Cloud className="h-3.5 w-3.5 shrink-0 text-slate-600" />
+              云端已归档 · 本地空间已释放（已纳入确定保存清单）
+            </div>
+          )}
+
+          <div className="mt-3 flex shrink-0 gap-2">
             {selectedItem.lifecycleState === 'missing' ? (
               <button
                 type="button"
@@ -930,8 +1189,37 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 className="btn-base btn-danger flex-1"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                清除该缺失记录
+                彻底删除该缺失记录
               </button>
+            ) : selectedItem.storageTier === 'cloud_archived' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenDownloadGuide(selectedItem.id)}
+                  className="btn-base btn-primary flex-1"
+                >
+                  <CloudDownload className="h-3.5 w-3.5" />
+                  云盘下载清单
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onToggleFavorite(selectedItem.id)}
+                  title={selectedItem.isFavorite ? '取消收藏' : '加入收藏'}
+                  className={`btn-base btn-secondary px-2.5 ${
+                    selectedItem.isFavorite ? 'text-amber-600' : 'text-slate-600'
+                  }`}
+                >
+                  <Star className={`h-3.5 w-3.5 ${selectedItem.isFavorite ? 'fill-amber-400 text-amber-500' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingDeleteCloudIds([selectedItem.id])}
+                  title="彻底删除（移出确定保存清单并标记云端待删）"
+                  className="btn-base btn-secondary px-2.5 text-red-600"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </>
             ) : (
               <>
                 <button
@@ -963,6 +1251,89 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </>
             )}
           </div>
+
+          {selectedItem.storageTier === 'cloud_archived' && (
+            <button
+              type="button"
+              onClick={onOpenQuickRestore}
+              title="从百度网盘下好 .c9r 并锁定保险库后，点此一键校验并归位至原目录"
+              className="btn-base btn-secondary mt-2 w-full shrink-0"
+            >
+              <span>去本机快速恢复归位</span>
+              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+            </button>
+          )}
+
+          {selectedItem.lifecycleState === 'active' && selectedItem.storageTier === 'local' && (
+            <div className="mt-2 flex shrink-0 gap-2">
+              {offloadQueueActions[selectedItem.id] === 'delete' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void onRemoveFromOffloadQueue([selectedItem.id])}
+                    className="btn-base btn-secondary flex-1 text-red-600"
+                    title="取消本次彻底删除，从待执行队列移出"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    移出删除队列
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenOffloadQueue}
+                    title="前往待执行队列核对并执行"
+                    className="btn-base btn-secondary px-2.5"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              ) : offloadQueueActions[selectedItem.id] === 'offload' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void onRemoveFromOffloadQueue([selectedItem.id])}
+                    className="btn-base btn-secondary flex-1"
+                    title="从待执行队列（云端归档）移出"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    移出归档队列
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenOffloadQueue}
+                    title="前往待执行队列核对并执行"
+                    className="btn-base btn-secondary px-2.5"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={selectedItem.backupState !== 'backed_up_confirmed'}
+                  onClick={() => void onAddToOffloadQueue([selectedItem.id])}
+                  title={
+                    selectedItem.backupState === 'backed_up_confirmed'
+                      ? '加入待执行队列（云端归档），锁定后释放本地 .c9r 空间并保留云端原件'
+                      : '请先确认上传至百度网盘后，再加入归档队列'
+                  }
+                  className="btn-base btn-secondary flex-1 disabled:opacity-45"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  加入归档队列
+                </button>
+              )}
+              {offloadQueueActions[selectedItem.id] !== 'delete' && (
+                <button
+                  type="button"
+                  onClick={() => setPendingDeleteLocalIds([selectedItem.id])}
+                  title="加入待执行队列（彻底删除）：锁定后删除本地文件并移出确定保存清单"
+                  className="btn-base btn-secondary px-2.5 text-red-600"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Tags Editor */}
           <div className="mt-4 border-t border-slate-100 pt-3">
@@ -1280,7 +1651,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </div>
             </div>
 
-            <div className="mt-5 flex justify-end gap-2">
+            <div className="mt-5 flex justify-center gap-2.5">
               <button
                 type="button"
                 onClick={() => setDownloadGuide(null)}
@@ -1402,7 +1773,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               })}
             </div>
 
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
               <button
                 type="button"
                 onClick={() => {
@@ -1519,6 +1890,61 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         }}
       />
 
+      <ConfirmDialog
+        open={Boolean(pendingDeleteLocalIds && pendingDeleteLocalIds.length > 0)}
+        tone="danger"
+        title={`将 ${pendingDeleteLocalIds?.length ?? 0} 个文件加入「待彻底删除」队列？`}
+        description="为确保解锁态绝对只读、不触发任何密文或目录元数据变动，本次仅将所选文件加入「待执行队列（彻底删除）」。锁定 Cryptomator 后，在「待执行队列」一键执行即可安全删除本地密文并移出「确定保存文件清单」。"
+        details={[
+          '若你只想腾出本机空间而保留云端原件，请取消并改用「加入归档队列」',
+          '执行彻底删除后，若此前已上传网盘，下次批次将提示同步删除云端对应密文'
+        ]}
+        confirmLabel="加入待彻底删除队列"
+        busy={deletingAction}
+        busyLabel="正在加入队列..."
+        onCancel={() => setPendingDeleteLocalIds(null)}
+        onConfirm={async () => {
+          if (!pendingDeleteLocalIds || pendingDeleteLocalIds.length === 0) return;
+          setDeletingAction(true);
+          try {
+            await onPermanentDeleteLocal(pendingDeleteLocalIds);
+            setCheckedMediaIds(new Set());
+            setMultiSelectMode(false);
+            setSelectedId(null);
+            setPendingDeleteLocalIds(null);
+          } finally {
+            setDeletingAction(false);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteCloudIds && pendingDeleteCloudIds.length > 0)}
+        tone="danger"
+        title={`确认彻底删除 ${pendingDeleteCloudIds?.length ?? 0} 项云端归档记录？`}
+        description="执行后，这些文件将从「确定保存文件清单」与归档保护中永久移除（缩略图同步清理）。下次锁定保险库并生成上传批次时，系统会自动列出对应的云端密文删除清单，以便你从百度网盘彻底清理。"
+        details={[
+          '若只是想把文件从云盘下回本地，请取消并点击「云盘下载清单」',
+          '彻底删除后将无法再通过本软件一键定位云端原件'
+        ]}
+        confirmLabel="确认彻底删除（含云端）"
+        busy={deletingAction}
+        busyLabel="正在移除..."
+        onCancel={() => setPendingDeleteCloudIds(null)}
+        onConfirm={async () => {
+          if (!pendingDeleteCloudIds || pendingDeleteCloudIds.length === 0) return;
+          setDeletingAction(true);
+          try {
+            await onPermanentDeleteCloudOrMissing(pendingDeleteCloudIds);
+            setCheckedMissingIds(new Set());
+            setSelectedId(null);
+            setPendingDeleteCloudIds(null);
+          } finally {
+            setDeletingAction(false);
+          }
+        }}
+      />
+
       {previewIndex >= 0 && visibleFiles[previewIndex] && (
         <MediaPreviewModal
           item={visibleFiles[previewIndex]}
@@ -1528,6 +1954,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           onNext={() => setPreviewId(visibleFiles[previewIndex + 1].id)}
           onClose={() => setPreviewId(null)}
           onReveal={onRevealInFinder}
+          onOpenDownloadGuide={(it) => void handleOpenDownloadGuide(it.id)}
         />
       )}
     </div>

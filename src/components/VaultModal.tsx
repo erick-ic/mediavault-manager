@@ -118,7 +118,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({ initial, onClose, onSubm
 
           {error && <p className="rounded-xl bg-red-500/10 px-3 py-2 text-[12px] text-red-600">{error}</p>}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex justify-center gap-2.5 pt-2">
             <button
               type="button"
               onClick={onClose}

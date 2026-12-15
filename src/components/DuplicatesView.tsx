@@ -9,7 +9,7 @@ import {
   Trash2,
   X
 } from 'lucide-react';
-import type { DeleteMediaResult, DuplicateGroup, MediaItem, VaultWithStatus } from '@shared/types';
+import type { DuplicateGroup, MediaItem, VaultWithStatus } from '@shared/types';
 import { formatBytes, formatDateTime } from '../utils/format';
 import { ConfirmDialog } from './ConfirmDialog';
 
@@ -20,10 +20,8 @@ interface DuplicatesViewProps {
   onRefreshStatus: () => Promise<VaultWithStatus | null>;
   onRefreshDuplicates: () => void;
   onRevealInFinder: (item: MediaItem) => void;
-  onConfirmDelete: (
-    mediaIds: string[],
-    mode?: 'trash' | 'unlink'
-  ) => Promise<DeleteMediaResult>;
+  onQueueDelete: (mediaIds: string[]) => Promise<number>;
+  onOpenOffloadQueue: () => void;
 }
 
 export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
@@ -33,16 +31,16 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   onRefreshStatus,
   onRefreshDuplicates,
   onRevealInFinder,
-  onConfirmDelete
+  onQueueDelete,
+  onOpenOffloadQueue
 }) => {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showConfirmModal, setShowConfirmModal] = useState(false);
-  const [fallbackUnlinkIds, setFallbackUnlinkIds] = useState<string[] | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteBanner, setDeleteBanner] = useState<{
     type: 'success' | 'warn';
     text: string;
-    canFallbackUnlink?: string[];
+    showQueueLink?: boolean;
   } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [checkingLock, setCheckingLock] = useState(false);
@@ -107,53 +105,25 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     });
   };
 
-  const handleExecuteDelete = async (mode: 'trash' | 'unlink' = 'trash', explicitIds?: string[]) => {
-    const targetIds = explicitIds ?? selectedItems.map((i) => i.id);
-    if (targetIds.length === 0 || (!explicitIds && invalidGroups.length > 0)) return;
+  const handleExecuteQueueDelete = async () => {
+    const targetIds = selectedItems.map((i) => i.id);
+    if (targetIds.length === 0 || invalidGroups.length > 0) return;
     setDeleting(true);
     setDeleteBanner(null);
     try {
-      const res = await onConfirmDelete(targetIds, mode);
+      const queuedCount = await onQueueDelete(targetIds);
       setShowConfirmModal(false);
-      setFallbackUnlinkIds(null);
-      if (res.deletedIds.length > 0) {
-        setSelectedIds((prev) => {
-          const next = new Set(prev);
-          for (const id of res.deletedIds) next.delete(id);
-          return next;
-        });
-      }
-      if (res.failedIds.length > 0) {
-        if (mode === 'trash') {
-          setDeleteBanner({
-            type: 'warn',
-            text:
-              res.deletedIds.length > 0
-                ? `已移入废纸篓 ${res.deletedIds.length} 份，另有 ${res.failedIds.length} 份因当前 Cryptomator 挂载卷不支持系统废纸篓而未能删除。`
-                : `当前 Cryptomator 挂载卷（如 FUSE-T / WebDAV）不支持 macOS 系统废纸篓，${res.failedIds.length} 份重复副本未能删除。`,
-            canFallbackUnlink: res.failedIds
-          });
-        } else {
-          setDeleteBanner({
-            type: 'warn',
-            text: `已删除 ${res.deletedIds.length} 份，仍有 ${res.failedIds.length} 份删除失败（请确认文件未被占用且保险库处于解锁状态）。`
-          });
-        }
-      } else if (res.deletedIds.length > 0) {
-        setDeleteBanner({
-          type: 'success',
-          text:
-            mode === 'unlink'
-              ? `已从加密卷安全删除 ${res.deletedIds.length} 份重复副本（每组均保留原件）。`
-              : `已将 ${res.deletedIds.length} 份重复副本移入系统废纸篓。`
-        });
-      }
+      setSelectedIds(new Set());
+      setDeleteBanner({
+        type: 'success',
+        text: `已将 ${queuedCount} 份重复副本加入「待执行队列（彻底删除）」（解锁态只读，未改动加密卷）。请锁定 Cryptomator 后前往队列一键执行删除。`,
+        showQueueLink: true
+      });
     } catch (err) {
       setShowConfirmModal(false);
-      setFallbackUnlinkIds(null);
       setDeleteBanner({
         type: 'warn',
-        text: err instanceof Error ? err.message : '删除重复副本失败，请重试'
+        text: err instanceof Error ? err.message : '加入待执行队列失败，请重试'
       });
     } finally {
       setDeleting(false);
@@ -247,14 +217,13 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             <span>{deleteBanner.text}</span>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {deleteBanner.canFallbackUnlink && deleteBanner.canFallbackUnlink.length > 0 && (
+            {deleteBanner.showQueueLink && (
               <button
                 type="button"
-                onClick={() => setFallbackUnlinkIds(deleteBanner.canFallbackUnlink!)}
-                className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-700"
+                onClick={onOpenOffloadQueue}
+                className="btn-base btn-secondary px-2.5 py-1 text-[11px]"
               >
-                <Trash2 className="h-3 w-3" />
-                改用直接从加密卷删除 ({deleteBanner.canFallbackUnlink.length})
+                前往待执行队列
               </button>
             )}
             <button
@@ -378,13 +347,13 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
       <ConfirmDialog
         open={showConfirmModal}
         tone="danger"
-        title={`确认将 ${selectedItems.length} 个重复副本移入废纸篓？`}
-        description="文件将通过 macOS 系统废纸篓安全删除，且每组重复文件至少保留 1 份原件，操作将写入审计日志。"
-        confirmLabel="确认移入废纸篓"
+        title={`将 ${selectedItems.length} 个重复副本加入「待彻底删除」队列？`}
+        description="解锁态严格只读，不改动挂载盘文件；加入队列后每组重复文件仍保留至少 1 份原件。锁定 Cryptomator 后，在「待执行队列」一键即可安全删除对应密文副本。"
+        confirmLabel="加入待彻底删除队列"
         busy={deleting}
-        busyLabel="正在移入废纸篓..."
+        busyLabel="正在加入队列..."
         onCancel={() => setShowConfirmModal(false)}
-        onConfirm={() => handleExecuteDelete('trash')}
+        onConfirm={handleExecuteQueueDelete}
       >
         <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-200/80 bg-white/70 p-3">
           <ul className="space-y-1.5 font-mono text-[11px] text-slate-700">
@@ -396,23 +365,6 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           </ul>
         </div>
       </ConfirmDialog>
-
-      {/* Fallback Direct Unlink Confirmation (for Cryptomator FUSE-T / WebDAV volumes without Trash) */}
-      <ConfirmDialog
-        open={Boolean(fallbackUnlinkIds && fallbackUnlinkIds.length > 0)}
-        tone="danger"
-        title={`确认直接从加密卷删除 ${fallbackUnlinkIds?.length ?? 0} 个重复副本？`}
-        description="当前 Cryptomator 虚拟卷不支持 macOS 系统废纸篓。此操作将直接在加密卷内删除所选重复副本（不会把明文拷贝到卷外废纸篓，且每组仍保留至少 1 份 SHA-256 完全相同的原件）。"
-        details={[
-          '删除后无法从 macOS 废纸篓还原，但同组原件完整保留',
-          '锁定保险库后可在「网盘上传批次」同步更新云端密文状态'
-        ]}
-        confirmLabel="确认直接删除副本"
-        busy={deleting}
-        busyLabel="正在删除..."
-        onCancel={() => setFallbackUnlinkIds(null)}
-        onConfirm={() => handleExecuteDelete('unlink', fallbackUnlinkIds ?? [])}
-      />
     </div>
   );
 };

@@ -164,7 +164,7 @@ export class PlainMediaScanner {
         if (unchanged) {
           progress.processedFiles += 1;
           progress.skippedFiles += 1;
-          if (existing.lifecycleState !== 'active') {
+          if (existing.lifecycleState !== 'active' || existing.storageTier !== 'local') {
             toRestoreActive.push(existing.id);
           }
         } else {
@@ -184,7 +184,12 @@ export class PlainMediaScanner {
       >();
       const relocatedOldPaths = new Set<string>();
       for (const [relPath, rec] of existingMap.entries()) {
-        if (rec.lifecycleState === 'active' && !seenPaths.has(relPath) && rec.contentSha256) {
+        if (
+          rec.lifecycleState === 'active' &&
+          rec.storageTier === 'local' &&
+          !seenPaths.has(relPath) &&
+          rec.contentSha256
+        ) {
           const sig = `${rec.fileSize}:${rec.contentSha256}`;
           const list = vanishedBySignature.get(sig) ?? [];
           list.push({ id: rec.id, relativePath: relPath, hasThumbnail: rec.hasThumbnail });
@@ -329,7 +334,12 @@ export class PlainMediaScanner {
 
       const missingPaths: string[] = [];
       for (const [relPath, rec] of existingMap.entries()) {
-        if (rec.lifecycleState === 'active' && !seenPaths.has(relPath) && !relocatedOldPaths.has(relPath)) {
+        if (
+          rec.lifecycleState === 'active' &&
+          rec.storageTier === 'local' &&
+          !seenPaths.has(relPath) &&
+          !relocatedOldPaths.has(relPath)
+        ) {
           missingPaths.push(relPath);
         }
       }

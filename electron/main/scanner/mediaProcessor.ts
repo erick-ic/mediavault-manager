@@ -42,6 +42,7 @@ const IGNORED_NAMES = new Set([
   '.Trashes',
   '.fseventsd',
   '.TemporaryItems',
+  'Icon\r',
   'Thumbs.db',
   'desktop.ini'
 ]);

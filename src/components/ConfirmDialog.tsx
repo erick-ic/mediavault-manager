@@ -113,7 +113,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
 
         {children && <div className="mt-4">{children}</div>}
 
-        <div className="mt-5 flex justify-end gap-2">
+        <div className="mt-5 flex justify-center gap-2.5">
           <button
             type="button"
             disabled={busy}
