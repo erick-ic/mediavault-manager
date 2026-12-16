@@ -12,6 +12,7 @@ import {
   FileWarning,
   Film,
   FolderSearch,
+  FolderUp,
   GitCompareArrows,
   Image as ImageIcon,
   Lock,
@@ -86,14 +87,16 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
   const [brokenThumbIds, setBrokenThumbIds] = useState<Set<string>>(new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ChangeBatchDetail | null>(null);
-  const [loadingList, setLoadingList] = useState(false);
+  const [loadingList, setLoadingList] = useState(true);
   const [creating, setCreating] = useState(false);
   const [acting, setActing] = useState(false);
+  const [stagingUpload, setStagingUpload] = useState(false);
   const [confirmAction, setConfirmAction] = useState<'cancel' | 'confirm_upload' | null>(null);
   const [banner, setBanner] = useState<{
     type: 'info' | 'warn' | 'success';
     text: string;
     revealPath?: string;
+    showFilterModified?: boolean;
   } | null>(null);
   const [checkingLock, setCheckingLock] = useState(false);
   const [lockNotice, setLockNotice] = useState<string | null>(null);
@@ -122,6 +125,8 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
       setPreviewId(null);
     }
     setBrokenThumbIds(new Set());
+    setDiffFilter('all');
+    setShowNonDFiles(false);
   }, [isLocked, vault.id, selectedId]);
 
   const handleCheckLockedState = async () => {
@@ -263,13 +268,62 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
 
   const handleExportManifest = async () => {
     if (!detail) return;
-    const saved = await window.mediaVault.exportBatchCipherManifest(detail.batch.id);
-    if (saved) {
+    try {
+      const saved = await window.mediaVault.exportBatchCipherManifest(detail.batch.id);
+      if (saved) {
+        setBanner({
+          type: 'success',
+          text: `纯密文变更清单已导出（不含任何明文文件名）。`,
+          revealPath: saved
+        });
+      }
+    } catch (err) {
       setBanner({
-        type: 'success',
-        text: `纯密文变更清单已导出（不含任何明文文件名）。`,
-        revealPath: saved
+        type: 'warn',
+        text: err instanceof Error ? err.message : '导出纯密文清单失败，请重试'
       });
+    }
+  };
+
+  const handleStageUploadDir = async () => {
+    if (!detail) return;
+    setStagingUpload(true);
+    try {
+      const res = await window.mediaVault.stageBatchUploadDir(detail.batch.id);
+      const folderName = res.stagingDir.split('/').pop() || res.stagingDir;
+      const modeText =
+        res.copiedCount === 0
+          ? 'APFS 零空间克隆'
+          : res.clonedCount === 0
+            ? '跨卷复制'
+            : `克隆 ${res.clonedCount} / 复制 ${res.copiedCount}`;
+      const deleteNote =
+        res.deletedCount > 0 ? `；另有 ${res.deletedCount} 个删除项需按清单在网盘手动清理` : '';
+      const missingNote =
+        res.missingCount > 0 ? `（有 ${res.missingCount} 个密文本地已缺失未包含）` : '';
+
+      let guideText: string;
+      if (res.modifiedStagedCount > 0 && res.addedStagedCount > 0) {
+        guideText = `已拆分为「${res.addedDirName}」（${res.addedStagedCount} 个，直接拖入网盘根目录）与「${res.modifiedDirName}」（${res.modifiedStagedCount} 个，因百度网盘不支持覆盖，请先删网盘同名旧文件再拖入，避免产生 (1) 副本）`;
+      } else if (res.modifiedStagedCount > 0) {
+        guideText = `本批均为修改项，已放入「${res.modifiedDirName}」。因百度网盘不支持覆盖，请先在网盘删除这 ${res.modifiedStagedCount} 个同名旧文件后再拖入上传，避免产生 (1) 副本`;
+      } else {
+        guideText = `纯新增密文无同名冲突，直接将目录内的子文件夹拖入百度网盘保险库根目录即可`;
+      }
+
+      setBanner({
+        type: res.missingCount > 0 || res.modifiedStagedCount > 0 ? 'warn' : 'success',
+        text: `已在「下载/${folderName}」生成增量上传目录（共 ${res.stagedCount} 个密文，约 ${formatBytes(res.totalBytes)}，${modeText}）${missingNote}。${guideText}；传完直接删除该临时目录即可${deleteNote}。`,
+        revealPath: res.stagingDir,
+        showFilterModified: res.modifiedStagedCount > 0
+      });
+    } catch (err) {
+      setBanner({
+        type: 'warn',
+        text: err instanceof Error ? err.message : '生成增量上传目录失败，请重试'
+      });
+    } finally {
+      setStagingUpload(false);
     }
   };
 
@@ -345,7 +399,19 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
           }`}
         >
           <span>{banner.text}</span>
-          <div className="flex shrink-0 items-center gap-3">
+          <div className="flex shrink-0 items-center gap-2">
+            {banner.showFilterModified && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('cipher');
+                  setDiffFilter('modified');
+                }}
+                className="inline-flex items-center gap-1 rounded-md bg-amber-600/15 px-2 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-600/25"
+              >
+                查看修改项
+              </button>
+            )}
             {banner.revealPath && (
               <button
                 type="button"
@@ -475,7 +541,24 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={
+                        stagingUpload ||
+                        detail.batch.cipherAddedCount + detail.batch.cipherModifiedCount === 0
+                      }
+                      title="将本批次新增与修改的密文按原始目录结构打包到「下载」目录（APFS 零额外占用）；含修改项时自动拆分子目录，防止百度网盘生成 (1) 副本"
+                      onClick={() => void handleStageUploadDir()}
+                      className="btn-base btn-secondary"
+                    >
+                      {stagingUpload ? (
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FolderUp className="h-3.5 w-3.5" />
+                      )}
+                      {stagingUpload ? '正在生成上传目录...' : '生成增量上传目录'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => void handleExportManifest()}
@@ -614,7 +697,7 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                           提醒：本批次包含 {detail.batch.cipherDeletedCount} 个删除密文，请同步在百度网盘中删除对应文件
                         </div>
                         <p className="mt-0.5 text-[11px] leading-relaxed text-red-800/85">
-                          彻底删除、清理重复文件，或重命名/移动文件均会产生旧密文删除记录（云端归档文件受保护，不会出现在此）。建议先点击下方「复制名」到百度网盘顶部搜索并删除，再确认本批次以保持云端与本地 1:1 一致。
+                          彻底删除、清理重复文件，或重命名/移动文件均会产生旧密文删除记录（云端归档文件受保护，不会出现在此）。建议先点击下方「复制名」到百度网盘顶部搜索并删除，再确认本批次以保持云端与本地 1:1 一致。<strong>防误删提示：百度网盘搜索支持模糊匹配，删除前请务必核对完整文件名与文件大小完全一致后再删除。</strong>
                         </p>
                       </div>
                     </div>

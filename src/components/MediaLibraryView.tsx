@@ -31,6 +31,7 @@ import {
   Star,
   Tag as TagIcon,
   Trash2,
+  Upload,
   X
 } from 'lucide-react';
 import type {
@@ -166,6 +167,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [pendingDeleteLocalIds, setPendingDeleteLocalIds] = useState<string[] | null>(null);
   const [pendingDeleteCloudIds, setPendingDeleteCloudIds] = useState<string[] | null>(null);
   const [deletingAction, setDeletingAction] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [batchFeedback, setBatchFeedback] = useState<{
     text: string;
     showQueueLink?: boolean;
@@ -179,7 +181,16 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   useEffect(() => {
     setCurrentFolder('');
     setFormatFilter('all');
+    setBatchFeedback(null);
   }, [vault.id]);
+
+  // Clear cross-category multi-selection & stale notices when switching category or tag
+  useEffect(() => {
+    setCheckedMediaIds(new Set());
+    setCheckedMissingIds(new Set());
+    setMultiSelectMode(false);
+    setBatchFeedback(null);
+  }, [category, activeTag?.id]);
 
   // Immediately dismiss preview modal when vault locks so it never reappears on unlock
   useEffect(() => {
@@ -351,6 +362,53 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     if (checkedMissingIds.size === 0) return items;
     return items.filter((i) => checkedMissingIds.has(i.id));
   }, [isRecoverySelectionView, checkedMissingIds, items]);
+
+  const handleImportMedia = async () => {
+    if (vault.isReadOnlyMount) {
+      setBatchFeedback({
+        text: '当前保险库为「只读挂载」模式，无法写入文件。请先在 Cryptomator 中锁定、取消勾选「只读模式」并重新解锁后再导入。'
+      });
+      return;
+    }
+
+    try {
+      const targetSubDir = browseMode === 'folder' ? currentFolder : '';
+      const destLabel = targetSubDir ? `/${targetSubDir}` : '保险库根目录';
+      const picked = await window.mediaVault.pickImportMediaFiles(
+        `选择要导入到「${destLabel}」的文件或文件夹`
+      );
+      if (picked.length === 0) return;
+
+      setImporting(true);
+      setBatchFeedback(null);
+      const res = await window.mediaVault.importFilesToVault(vault.id, picked, targetSubDir);
+      const extras: string[] = [];
+      if (res.renamedCount > 0) extras.push(`重名自动编号 ${res.renamedCount} 个`);
+      if (res.skippedDuplicateCount > 0) extras.push(`跳过已存在重复 ${res.skippedDuplicateCount} 个`);
+      if (res.skippedIgnoredCount > 0) extras.push(`已过滤系统隐藏文件 ${res.skippedIgnoredCount} 个`);
+      if (res.failedCount > 0) {
+        extras.push(`失败 ${res.failedCount} 个${res.firstError ? `：${res.firstError}` : ''}`);
+      }
+      const extraText = extras.length > 0 ? `（${extras.join('，')}）` : '';
+
+      if (res.importedCount > 0) {
+        setBatchFeedback({
+          text: `已直接导入 ${res.importedCount} 个文件（约 ${formatBytes(res.totalBytes)}）到「${destLabel}」${extraText}，未经过 Finder，不产生 .DS_Store，正在自动刷新图库索引...`
+        });
+        onStartScan();
+      } else {
+        setBatchFeedback({
+          text: `本次未新增导入文件${extraText || '（未发现可导入的文件）'}。`
+        });
+      }
+    } catch (err) {
+      setBatchFeedback({
+        text: err instanceof Error ? err.message : '导入文件失败，请重试'
+      });
+    } finally {
+      setImporting(false);
+    }
+  };
 
   const handleManualCheckUnlock = async () => {
     setCheckingLock(true);
@@ -560,6 +618,29 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 <ArrowUpNarrowWide className="h-3.5 w-3.5" />
               )}
             </button>
+
+            {!isRecoverySelectionView && (
+              <button
+                type="button"
+                disabled={importing || isScanning}
+                onClick={() => void handleImportMedia()}
+                title={
+                  vault.isReadOnlyMount
+                    ? '当前为只读挂载，请先在 Cryptomator 取消只读模式并重新解锁后再导入'
+                    : browseMode === 'folder' && currentFolder
+                      ? `直接导入文件或文件夹到当前目录（/${currentFolder}），绕过 Finder 避免产生 .DS_Store`
+                      : '直接导入文件或文件夹到保险库根目录，绕过 Finder 避免产生 .DS_Store'
+                }
+                className={`btn-base btn-secondary ${vault.isReadOnlyMount ? 'opacity-70' : ''}`}
+              >
+                {importing ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Upload className="h-3.5 w-3.5" />
+                )}
+                {importing ? '导入中...' : '导入文件'}
+              </button>
+            )}
 
             {isScanning && showPauseBtn ? (
               <button

@@ -19,6 +19,7 @@ import {
   Lock,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   Upload,
   Wrench,
   X
@@ -28,6 +29,7 @@ import type {
   CloudAuditPlan,
   CloudAuditProgress,
   CloudAuditVerifyResult,
+  CloudDeleteAnalysisResult,
   ConfirmedSnapshotInfo,
   SkeletonExportResult,
   SkeletonRestoreResult,
@@ -49,6 +51,7 @@ interface RestoreVerifyViewProps {
   onConsumeInitialTab?: () => void;
   onRebuildIndex: () => void;
   onDatabaseImported: () => Promise<void>;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 type VerifyTabKey =
@@ -217,7 +220,8 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   initialTab,
   onConsumeInitialTab,
   onRebuildIndex,
-  onDatabaseImported
+  onDatabaseImported,
+  onBusyChange
 }) => {
   const [snapshots, setSnapshots] = useState<ConfirmedSnapshotInfo[]>([]);
   const [selectedSnapshotId, setSelectedSnapshotId] = useState<string>('');
@@ -237,6 +241,9 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   const [cloudAuditProgress, setCloudAuditProgress] = useState<CloudAuditProgress | null>(null);
   const [cloudAuditDisplayPct, setCloudAuditDisplayPct] = useState(0);
   const [cloudAuditResult, setCloudAuditResult] = useState<CloudAuditVerifyResult | null>(null);
+  const [cloudDeleteAnalyzing, setCloudDeleteAnalyzing] = useState(false);
+  const [cloudDeleteResult, setCloudDeleteResult] = useState<CloudDeleteAnalysisResult | null>(null);
+  const [cloudDeleteFilter, setCloudDeleteFilter] = useState<'all' | 'safe_to_delete' | 'keep' | 'unknown'>('all');
   const [spotChecking, setSpotChecking] = useState(false);
   const [spotCheckProgress, setSpotCheckProgress] = useState<SpotCheckProgress | null>(null);
   const [reportsByTarget, setReportsByTarget] = useState<{
@@ -251,6 +258,29 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   const [dbBusy, setDbBusy] = useState(false);
   const [placing, setPlacing] = useState(false);
   const [rebuildSpinning, setRebuildSpinning] = useState(false);
+
+  const isAnyVerifyBusy =
+    verifying ||
+    topologyChecking ||
+    skeletonBusy ||
+    cloudAuditVerifying ||
+    cloudDeleteAnalyzing ||
+    spotChecking ||
+    dbBusy ||
+    placing;
+
+  const onBusyChangeRef = React.useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+
+  useEffect(() => {
+    onBusyChangeRef.current?.(isAnyVerifyBusy);
+  }, [isAnyVerifyBusy]);
+
+  useEffect(() => {
+    return () => {
+      onBusyChangeRef.current?.(false);
+    };
+  }, []);
   const [confirmDialog, setConfirmDialog] = useState<'rebuild' | 'import_db' | null>(null);
   const [placeResult, setPlaceResult] = useState<AutoPlaceCipherResult | null>(null);
   const [copiedIssuePath, setCopiedIssuePath] = useState<string | null>(null);
@@ -373,6 +403,31 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
 
   const handleCancelCloudAudit = async () => {
     await window.mediaVault.cancelCloudAudit(vault.id);
+  };
+
+  const handleAnalyzeCloudDelete = async () => {
+    setNotice(null);
+    const picked = await window.mediaVault.pickCipherFiles(
+      '选择从百度网盘下载的待判定文件或整个文件夹（计算 SHA-256 判定是否可安全从网盘删除）'
+    );
+    if (picked.length === 0) return;
+
+    setCloudDeleteAnalyzing(true);
+    try {
+      const res = await window.mediaVault.analyzeCloudFilesForDeletion(vault.id, picked);
+      setCloudDeleteResult(res);
+      setCloudDeleteFilter(res.safeToDeleteCount > 0 ? 'safe_to_delete' : 'all');
+      if (res.totalScanned === 0) {
+        setNotice({ type: 'error', text: '所选路径中未找到可分析的文件（已自动忽略系统与下载临时文件）。' });
+      }
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : '云端文件留存判定失败'
+      });
+    } finally {
+      setCloudDeleteAnalyzing(false);
+    }
   };
 
   useEffect(() => {
@@ -1136,6 +1191,241 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                   </div>
                 </div>
               </section>
+
+              {/* Cloud File Retention / Safe-to-Delete Analyzer */}
+              <section className="glass-panel rounded-2xl p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Trash2 className="h-4 w-4 text-slate-500" />
+                      <h2 className="text-[14px] font-semibold text-slate-900">
+                        云端文件留存 / 可删判定
+                      </h2>
+                      <span className="rounded-full bg-slate-500/10 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                        对照最新基准 · 归档表 · 历史删除记录
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[12px] text-slate-500">
+                      从百度网盘下载任意可疑 <code className="font-mono">.c9r</code> / <code className="font-mono">.c9s</code> 文件或目录后在此分析：按 SHA-256 精确区分「<strong>必须保留</strong>（活跃/已归档/关键元数据）」、「<strong>可安全从网盘删除</strong>（历史已删旧密文）」与「<strong>未知需核实</strong>」。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cloudDeleteAnalyzing}
+                    onClick={() => void handleAnalyzeCloudDelete()}
+                    className="btn-base btn-secondary shrink-0"
+                  >
+                    {cloudDeleteAnalyzing ? (
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FileSearch className="h-3.5 w-3.5" />
+                    )}
+                    {cloudDeleteAnalyzing ? '正在计算 SHA-256...' : '选择网盘下载文件分析'}
+                  </button>
+                </div>
+
+                {cloudDeleteResult && (
+                  <div className="mt-4 space-y-3 border-t border-slate-900/6 pt-3.5">
+                    <div className="grid grid-cols-3 gap-2.5 text-center">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCloudDeleteFilter((prev) =>
+                            prev === 'safe_to_delete' ? 'all' : 'safe_to_delete'
+                          )
+                        }
+                        style={
+                          cloudDeleteFilter === 'safe_to_delete'
+                            ? { boxShadow: 'inset 0 0 0 1.5px #ef4444' }
+                            : undefined
+                        }
+                        className="rounded-xl bg-red-50/80 p-2.5 transition-all hover:bg-red-50"
+                      >
+                        <div className="font-mono text-lg font-semibold text-red-700">
+                          {cloudDeleteResult.safeToDeleteCount}
+                        </div>
+                        <div className="text-[11px] text-red-600">
+                          可安全从网盘删除
+                          {cloudDeleteResult.safeToDeleteBytes > 0
+                            ? ` (${formatBytes(cloudDeleteResult.safeToDeleteBytes)})`
+                            : ''}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCloudDeleteFilter((prev) => (prev === 'keep' ? 'all' : 'keep'))
+                        }
+                        style={
+                          cloudDeleteFilter === 'keep'
+                            ? { boxShadow: 'inset 0 0 0 1.5px #10b981' }
+                            : undefined
+                        }
+                        className="rounded-xl bg-emerald-50/80 p-2.5 transition-all hover:bg-emerald-50"
+                      >
+                        <div className="font-mono text-lg font-semibold text-emerald-700">
+                          {cloudDeleteResult.keepCount}
+                        </div>
+                        <div className="text-[11px] text-emerald-600">必须保留（严禁删除）</div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCloudDeleteFilter((prev) => (prev === 'unknown' ? 'all' : 'unknown'))
+                        }
+                        style={
+                          cloudDeleteFilter === 'unknown'
+                            ? { boxShadow: 'inset 0 0 0 1.5px #f59e0b' }
+                            : undefined
+                        }
+                        className="rounded-xl bg-amber-50/80 p-2.5 transition-all hover:bg-amber-50"
+                      >
+                        <div className="font-mono text-lg font-semibold text-amber-700">
+                          {cloudDeleteResult.unknownCount}
+                        </div>
+                        <div className="text-[11px] text-amber-700">未知文件（需核实）</div>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                      <span>
+                        共分析 {cloudDeleteResult.totalScanned} 个文件 · 耗时{' '}
+                        {formatElapsedMs(cloudDeleteResult.durationMs)}
+                        {cloudDeleteResult.baselineBatchNumber
+                          ? ` · 对照最新基准批次 #${cloudDeleteResult.baselineBatchNumber}`
+                          : ''}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {cloudDeleteFilter !== 'all' && (
+                          <button
+                            type="button"
+                            onClick={() => setCloudDeleteFilter('all')}
+                            className="rounded-md px-2 py-0.5 text-[11px] text-slate-500 hover:bg-slate-900/5 hover:text-slate-800"
+                          >
+                            显示全部 ({cloudDeleteResult.totalScanned})
+                          </button>
+                        )}
+                        {cloudDeleteResult.safeToDeleteCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const names = cloudDeleteResult.items
+                                .filter((i) => i.verdict === 'safe_to_delete')
+                                .map((i) => i.sourceFileName)
+                                .join('\n');
+                              await navigator.clipboard.writeText(names);
+                              setCopiedIssuePath('cloud-del-all');
+                              setTimeout(() => setCopiedIssuePath(null), 1800);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            {copiedIssuePath === 'cloud-del-all' ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-600" />
+                                已复制全部可删文件名
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                复制全部可删文件名
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {cloudDeleteResult.items.length > 0 && (
+                      <div className="max-h-72 overflow-y-auto rounded-xl border border-slate-200/80 bg-white/75 divide-y divide-slate-100">
+                        {cloudDeleteResult.items
+                          .filter(
+                            (it) =>
+                              cloudDeleteFilter === 'all' || it.verdict === cloudDeleteFilter
+                          )
+                          .map((it, idx) => {
+                            const keepLabel =
+                              it.keepReason === 'critical_meta'
+                                ? '必须保留 · 关键元数据'
+                                : it.keepReason === 'cloud_archived'
+                                  ? '必须保留 · 云端已归档'
+                                  : it.keepReason === 'pending_batch'
+                                    ? '必须保留 · 待确认批次'
+                                    : '必须保留 · 活跃文件';
+
+                            return (
+                              <div
+                                key={`${it.sourceFileName}-${idx}`}
+                                className="flex items-center justify-between gap-3 px-3 py-2.5 text-[11px]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span
+                                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                        it.verdict === 'safe_to_delete'
+                                          ? 'bg-red-100 text-red-700'
+                                          : it.verdict === 'keep'
+                                            ? 'bg-emerald-100 text-emerald-700'
+                                            : 'bg-amber-100 text-amber-800'
+                                      }`}
+                                    >
+                                      {it.verdict === 'safe_to_delete'
+                                        ? '可安全删除'
+                                        : it.verdict === 'keep'
+                                          ? keepLabel
+                                          : '未知 · 需核实'}
+                                    </span>
+                                    <span
+                                      className="truncate font-mono font-medium text-slate-800"
+                                      title={it.matchedCipherRelPath ?? it.sourceFileName}
+                                    >
+                                      {it.sourceFileName}
+                                    </span>
+                                    <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                                      {formatBytes(it.actualSize)}
+                                    </span>
+                                    {it.matchedPlainName && (
+                                      <span className="truncate rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                                        明文：{it.matchedPlainName}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="mt-0.5 text-[10.5px] text-slate-500">
+                                    {it.reason}
+                                  </div>
+                                </div>
+                                {(it.verdict === 'safe_to_delete' || it.verdict === 'unknown') && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await navigator.clipboard.writeText(it.sourceFileName);
+                                      setCopiedIssuePath(`cdel:${it.sourceFileName}:${idx}`);
+                                      setTimeout(() => setCopiedIssuePath(null), 1600);
+                                    }}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10.5px] text-slate-600 hover:bg-slate-50"
+                                  >
+                                    {copiedIssuePath === `cdel:${it.sourceFileName}:${idx}` ? (
+                                      <>
+                                        <Check className="h-3 w-3 text-emerald-600" />
+                                        已复制
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3 w-3" />
+                                        复制名
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
             </>
           )}
         </div>
@@ -1877,10 +2167,10 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
         <div className="space-y-5">
           {/* Post-Unlock Media Spot Check */}
           <section className="glass-panel rounded-2xl p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 <FileSearch className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
-                <div>
+                <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-[14px] font-semibold text-slate-900">媒体可读性抽查</h2>
                     <span
@@ -2009,10 +2299,10 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
 
           {/* Low-Frequency Full Index Rebuild (requires unlocked vault) */}
           <section className="glass-panel rounded-2xl p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 <Wrench className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
-                <div>
+                <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-[14px] font-semibold text-slate-900">强制重建全量媒体索引</h2>
                     <span

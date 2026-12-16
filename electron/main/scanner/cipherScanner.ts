@@ -1,6 +1,8 @@
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  BatchUploadStagingResult,
   ChangeBatchDetail,
   CipherDiffType,
   CreateChangeBatchResult
@@ -145,6 +147,9 @@ export async function generateCipherChangeBatch(
   // Carry forward offloaded entries into the snapshot entries list while emitting real deletes
   const snapshotEntries = [...entries];
   for (const [relPath, prev] of baseMap.entries()) {
+    if (shouldIgnoreEntry(path.posix.basename(relPath))) {
+      continue;
+    }
     if (!currentPathSet.has(relPath)) {
       if (offloadedMap.has(relPath)) {
         snapshotEntries.push({
@@ -300,6 +305,210 @@ export function formatCipherManifestMarkdown(detail: ChangeBatchDetail): string 
   }
   lines.push('');
   return lines.join('\n');
+}
+
+function formatLocalTimestampForFolder(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+async function allocateUniqueDir(parentDir: string, baseName: string): Promise<string> {
+  await fs.mkdir(parentDir, { recursive: true });
+  for (let suffix = 0; suffix < 100; suffix += 1) {
+    const candidate = path.join(parentDir, suffix === 0 ? baseName : `${baseName}-${suffix}`);
+    try {
+      await fs.mkdir(candidate);
+      return candidate;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') continue;
+      throw err;
+    }
+  }
+  throw new Error('无法在下载目录创建唯一的增量上传文件夹，请稍后重试');
+}
+
+/**
+ * Stages all added and modified ciphertext files from a batch into a pure-ciphertext
+ * directory tree under baseDir (e.g. ~/Downloads), preserving exact Cryptomator relative paths.
+ * Uses APFS copy-on-write clones (0 extra space, isolated inode) when on the same APFS volume,
+ * and falls back to normal file copy across volumes.
+ */
+export async function stageBatchUploadDirectory(
+  db: VaultDatabase,
+  batchId: string,
+  baseDir: string,
+  assertPathSafe?: (targetPath: string) => void
+): Promise<BatchUploadStagingResult> {
+  const detail = db.getChangeBatchDetail(batchId, false);
+  if (!detail) {
+    throw new Error('未找到对应的上传批次');
+  }
+
+  const vault = db.getVault(detail.batch.vaultId);
+  if (!vault) {
+    throw new Error('未找到对应的保险库配置');
+  }
+
+  const uploadDiffs = detail.cipherDiffs.filter(
+    (d) => d.diffType === 'added' || d.diffType === 'modified'
+  );
+  const hasAdded = uploadDiffs.some((d) => d.diffType === 'added');
+  const hasModified = uploadDiffs.some((d) => d.diffType === 'modified');
+  const deletedCount = detail.cipherDiffs.filter((d) => d.diffType === 'deleted').length;
+
+  if (uploadDiffs.length === 0) {
+    throw new Error('本批次没有需要上传的新增或修改密文文件（仅包含删除项）');
+  }
+
+  const cipherRoot = path.resolve(vault.cipherRootPath);
+  try {
+    const stat = await fs.stat(cipherRoot);
+    if (!stat.isDirectory()) {
+      throw new Error('底层加密仓库目录不存在');
+    }
+  } catch {
+    throw new Error('找不到底层加密仓库目录，请检查保险库路径配置');
+  }
+
+  // Because Baidu Netdisk does not support overwrite and auto-renames colliding files to "(1)",
+  // separate modified files into a clearly labelled subfolder whenever any modified file exists.
+  const splitByDiffType = hasModified;
+  const addedDirName = splitByDiffType && hasAdded ? '1-直接上传-新增密文' : null;
+  const modifiedDirName = splitByDiffType
+    ? hasAdded
+      ? '2-先删网盘旧文件再传-修改密文'
+      : '先删网盘旧文件再传-修改密文'
+    : null;
+
+  const folderName = `MediaVault-Upload-Batch-${detail.batch.batchNumber}-${formatLocalTimestampForFolder(new Date())}`;
+  const candidateCheck = path.join(baseDir, folderName);
+  assertPathSafe?.(candidateCheck);
+
+  const stagingDir = await allocateUniqueDir(baseDir, folderName);
+  const resolvedStaging = path.resolve(stagingDir);
+
+  let clonedCount = 0;
+  let copiedCount = 0;
+  let addedStagedCount = 0;
+  let modifiedStagedCount = 0;
+  let missingCount = 0;
+  let totalBytes = 0;
+
+  let cursor = 0;
+  const concurrency = Math.min(8, Math.max(1, uploadDiffs.length));
+
+  const worker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= uploadDiffs.length) break;
+
+      const diff = uploadDiffs[idx];
+      const src = path.resolve(cipherRoot, diff.cipherRelPath);
+      const bucketDir =
+        diff.diffType === 'modified'
+          ? modifiedDirName
+            ? path.join(resolvedStaging, modifiedDirName)
+            : resolvedStaging
+          : addedDirName
+            ? path.join(resolvedStaging, addedDirName)
+            : resolvedStaging;
+      const dest = path.resolve(bucketDir, diff.cipherRelPath);
+
+      if (
+        (!src.startsWith(cipherRoot + path.sep) && src !== cipherRoot) ||
+        (!dest.startsWith(resolvedStaging + path.sep) && dest !== resolvedStaging)
+      ) {
+        missingCount += 1;
+        continue;
+      }
+
+      let srcStat;
+      try {
+        srcStat = await fs.stat(src);
+        if (!srcStat.isFile()) {
+          missingCount += 1;
+          continue;
+        }
+      } catch {
+        missingCount += 1;
+        continue;
+      }
+
+      await fs.mkdir(path.dirname(dest), { recursive: true });
+
+      try {
+        await fs.copyFile(src, dest, fsConstants.COPYFILE_FICLONE_FORCE);
+        clonedCount += 1;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (
+          code === 'ENOTSUP' ||
+          code === 'EXDEV' ||
+          code === 'EINVAL' ||
+          code === 'ENOSYS' ||
+          code === 'EOPNOTSUPP' ||
+          code === 'EPERM'
+        ) {
+          await fs.copyFile(src, dest);
+          copiedCount += 1;
+        } else {
+          throw err;
+        }
+      }
+
+      if (diff.diffType === 'modified') {
+        modifiedStagedCount += 1;
+      } else {
+        addedStagedCount += 1;
+      }
+      totalBytes += srcStat.size;
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  } catch (err) {
+    await fs.rm(resolvedStaging, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+
+  const stagedCount = clonedCount + copiedCount;
+  if (stagedCount === 0) {
+    await fs.rm(resolvedStaging, { recursive: true, force: true }).catch(() => {});
+    throw new Error('本地保险库中未找到本批次对应的密文文件，无法生成增量上传目录');
+  }
+
+  safeLog.info('CipherScanner', 'Staged incremental upload directory', {
+    vaultId: vault.id,
+    batchNumber: detail.batch.batchNumber,
+    stagedCount,
+    addedStagedCount,
+    modifiedStagedCount,
+    splitByDiffType,
+    clonedCount,
+    copiedCount,
+    missingCount,
+    deletedCount,
+    totalBytes
+  });
+
+  return {
+    stagingDir: resolvedStaging,
+    batchNumber: detail.batch.batchNumber,
+    stagedCount,
+    addedStagedCount,
+    modifiedStagedCount,
+    splitByDiffType,
+    addedDirName: addedStagedCount > 0 ? addedDirName : null,
+    modifiedDirName: modifiedStagedCount > 0 ? modifiedDirName : null,
+    clonedCount,
+    copiedCount,
+    missingCount,
+    deletedCount,
+    totalBytes
+  };
 }
 
 async function walkCipherDir(

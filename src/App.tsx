@@ -184,6 +184,9 @@ export function App() {
   const [vaults, setVaults] = useState<VaultWithStatus[]>([]);
   const [activeVaultId, setActiveVaultId] = useState<string | null>(null);
   const [section, setSection] = useState<NavSection>('dashboard');
+  const [displayedSection, setDisplayedSection] = useState<NavSection>('dashboard');
+  const sectionRef = useRef<NavSection>('dashboard');
+  sectionRef.current = section;
   const [syncSpinning, setSyncSpinning] = useState(false);
   const [showPauseBtn, setShowPauseBtn] = useState(false);
   const [category, setCategory] = useState<MediaFilterCategory>('all');
@@ -203,8 +206,23 @@ export function App() {
   const [duplicatesLoading, setDuplicatesLoading] = useState(false);
 
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [sortBy, setSortBy] = useState<MediaSortBy>('modifiedAt');
   const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!search.trim()) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedSearch(search), 180);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    mainScrollRef.current?.scrollTo({ top: 0 });
+  }, [displayedSection, activeVaultId]);
 
   const [scanProgress, setScanProgress] = useState<ScanProgress>(IDLE_PROGRESS(''));
   const [settings, setSettings] = useState<AppSettings>(readInitialSettings);
@@ -219,6 +237,30 @@ export function App() {
     Record<string, OffloadQueueAction>
   >({});
   const [initialVerifyTab, setInitialVerifyTab] = useState<'quick_restore' | null>(null);
+  const [visitedVerifyVaultIds, setVisitedVerifyVaultIds] = useState<Set<string>>(() => new Set());
+  const [busyVerifyVaultIds, setBusyVerifyVaultIds] = useState<Set<string>>(() => new Set());
+
+  const handleVerifyBusyChange = useCallback((vaultId: string, busy: boolean) => {
+    setBusyVerifyVaultIds((prev) => {
+      const has = prev.has(vaultId);
+      if (busy === has) return prev;
+      const next = new Set(prev);
+      if (busy) next.add(vaultId);
+      else next.delete(vaultId);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (displayedSection === 'verify' && activeVaultId) {
+      setVisitedVerifyVaultIds((prev) => {
+        if (prev.has(activeVaultId)) return prev;
+        const next = new Set(prev);
+        next.add(activeVaultId);
+        return next;
+      });
+    }
+  }, [displayedSection, activeVaultId]);
   const [sidebarTagInput, setSidebarTagInput] = useState('');
   const [vaultSortMenuOpen, setVaultSortMenuOpen] = useState(false);
   const vaultSortMenuRef = useRef<HTMLDivElement | null>(null);
@@ -293,11 +335,21 @@ export function App() {
   }, [activeVault]);
 
   const loadMedia = useCallback(async () => {
-    if (!activeVault) return;
+    if (!activeVault) {
+      if (sectionRef.current === 'library') {
+        setDisplayedSection('library');
+      }
+      return;
+    }
     if (activeVault.lockState !== 'unlocked') {
+      setDisplayedCategory(category);
+      setDisplayedTagId(activeTagId);
       setMediaItems([]);
       setMediaTotal(0);
       setMediaLoading(false);
+      if (sectionRef.current === 'library') {
+        setDisplayedSection('library');
+      }
       return;
     }
 
@@ -305,9 +357,14 @@ export function App() {
     const targetCategory = category;
     const targetTagId = activeTagId;
     // Only show loading placeholder if local SQLite query takes > 150ms,
-    // eliminating the 1-frame white flash when switching sidebar categories.
+    // eliminating the 1-frame flash when switching sidebar categories or sections.
     const loadingTimer = setTimeout(() => {
       if (mediaReqSeqRef.current === reqId) {
+        if (sectionRef.current === 'library') {
+          setDisplayedSection('library');
+        }
+        setDisplayedCategory(targetCategory);
+        setDisplayedTagId(targetTagId);
         setMediaLoading(true);
       }
     }, 150);
@@ -317,15 +374,18 @@ export function App() {
         vaultId: activeVault.id,
         category: targetTagId ? 'all' : targetCategory,
         tagId: targetTagId,
-        search,
+        search: debouncedSearch,
         sortBy,
         sortOrder,
         limit: 2000,
         offset: 0
       });
       if (mediaReqSeqRef.current === reqId) {
-        // Atomically commit category, tag, items & total together so toolbar buttons
-        // (e.g. missing-view actions) and grid content never mismatch for 1 frame.
+        // Atomically commit section, category, tag, items & total together so switching
+        // from duplicates/other views to any library category never flashes stale content.
+        if (sectionRef.current === 'library') {
+          setDisplayedSection('library');
+        }
         setDisplayedCategory(targetCategory);
         setDisplayedTagId(targetTagId);
         setMediaItems(res.items);
@@ -337,7 +397,7 @@ export function App() {
         setMediaLoading(false);
       }
     }
-  }, [activeVault, category, activeTagId, search, sortBy, sortOrder]);
+  }, [activeVault, category, activeTagId, debouncedSearch, sortBy, sortOrder]);
 
   const loadRecentMedia = useCallback(async () => {
     if (!activeVault || activeVault.lockState !== 'unlocked') {
@@ -365,12 +425,18 @@ export function App() {
     if (!activeVault || activeVault.lockState !== 'unlocked') {
       setDuplicateGroups([]);
       setDuplicatesLoading(false);
+      if (sectionRef.current === 'duplicates') {
+        setDisplayedSection('duplicates');
+      }
       return;
     }
 
     const reqId = ++dupReqSeqRef.current;
     const loadingTimer = setTimeout(() => {
       if (dupReqSeqRef.current === reqId) {
+        if (sectionRef.current === 'duplicates') {
+          setDisplayedSection('duplicates');
+        }
         setDuplicatesLoading(true);
       }
     }, 150);
@@ -378,6 +444,9 @@ export function App() {
     try {
       const groups = await window.mediaVault.getDuplicateGroups(activeVault.id);
       if (dupReqSeqRef.current === reqId) {
+        if (sectionRef.current === 'duplicates') {
+          setDisplayedSection('duplicates');
+        }
         setDuplicateGroups(groups);
       }
     } finally {
@@ -598,8 +667,10 @@ export function App() {
   useEffect(() => {
     if (section === 'duplicates') {
       void loadDuplicates();
-    } else {
+    } else if (section === 'library') {
       void loadMedia();
+    } else {
+      setDisplayedSection(section);
     }
   }, [section, loadMedia, loadDuplicates]);
 
@@ -1001,14 +1072,25 @@ export function App() {
                           <span
                             className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium leading-none ${
                               v.lockState === 'unlocked'
-                                ? 'bg-emerald-500/12 text-emerald-700'
+                                ? v.isReadOnlyMount
+                                  ? 'bg-emerald-500/12 text-emerald-700'
+                                  : 'bg-sky-500/12 text-sky-700'
                                 : v.lockState === 'locked'
                                   ? 'bg-amber-500/15 text-amber-700'
                                   : 'bg-red-500/12 text-red-600'
                             }`}
+                            title={
+                              v.lockState === 'unlocked'
+                                ? v.isReadOnlyMount
+                                  ? '当前为只读挂载（安全浏览，不会产生 .DS_Store 等写入）'
+                                  : '当前为可写挂载（导入文件完成后建议切回只读或锁定）'
+                                : undefined
+                            }
                           >
                             {v.lockState === 'unlocked'
-                              ? '已解锁'
+                              ? v.isReadOnlyMount
+                                ? '已解锁 · 只读'
+                                : '已解锁 · 可写'
                               : v.lockState === 'locked'
                                 ? '已锁定'
                                 : '路径异常'}
@@ -1265,6 +1347,12 @@ export function App() {
               <SidebarItem
                 icon={<ShieldCheck className="h-4 w-4" />}
                 label="恢复与校验中心"
+                running={
+                  activeVault
+                    ? busyVerifyVaultIds.has(activeVault.id)
+                    : busyVerifyVaultIds.size > 0
+                }
+                runningLabel="校验中"
                 active={section === 'verify'}
                 onClick={() => {
                   setSection('verify');
@@ -1293,8 +1381,8 @@ export function App() {
       <div className="relative flex flex-1 flex-col overflow-hidden">
         <div className="titlebar-drag pointer-events-auto absolute inset-x-0 top-0 z-20 h-2.5" />
 
-        <main className="flex-1 overflow-y-auto">
-          {section === 'settings' ? (
+        <main ref={mainScrollRef} className="flex-1 overflow-y-auto">
+          {displayedSection === 'settings' ? (
             <SettingsView
               settings={settings}
               vaultCount={vaults.length}
@@ -1322,7 +1410,7 @@ export function App() {
                 </button>
               </div>
             </div>
-          ) : section === 'dashboard' ? (
+          ) : displayedSection === 'dashboard' ? (
             <DashboardView
               vault={activeVault}
               stats={stats}
@@ -1365,7 +1453,7 @@ export function App() {
               }}
               onRevealCipher={() => void window.mediaVault.revealCipherRootInFinder(activeVault.id)}
             />
-          ) : section === 'library' ? (
+          ) : displayedSection === 'library' ? (
             <MediaLibraryView
               key={activeVault.id}
               vault={activeVault}
@@ -1435,7 +1523,7 @@ export function App() {
                 await refreshAll();
               }}
             />
-          ) : section === 'offload_queue' ? (
+          ) : displayedSection === 'offload_queue' ? (
             <OffloadQueueView
               key={activeVault.id}
               vault={activeVault}
@@ -1463,7 +1551,7 @@ export function App() {
                 setActiveTagId(null);
               }}
             />
-          ) : section === 'duplicates' ? (
+          ) : displayedSection === 'duplicates' ? (
             <DuplicatesView
               key={activeVault.id}
               vault={activeVault}
@@ -1488,7 +1576,7 @@ export function App() {
                 setActiveTagId(null);
               }}
             />
-          ) : section === 'batches' ? (
+          ) : displayedSection === 'batches' ? (
             <ChangeBatchesView
               key={activeVault.id}
               vault={activeVault}
@@ -1505,20 +1593,36 @@ export function App() {
                 setSection('library');
               }}
             />
-          ) : (
-            <RestoreVerifyView
-              key={activeVault.id}
-              vault={activeVault}
-              spotCheckSampleLimit={settings.spotCheckSampleLimit}
-              initialTab={initialVerifyTab}
-              onConsumeInitialTab={() => setInitialVerifyTab(null)}
-              onRebuildIndex={() => void handleStartScan(true)}
-              onDatabaseImported={async () => {
-                await loadVaults();
-                await refreshAll();
-              }}
-            />
-          )}
+          ) : null}
+
+          {/* Keep RestoreVerifyView mounted across tab/vault switches so long-running
+              verification, spot-check, and cloud-audit tasks continue seamlessly in background */}
+          {vaults
+            .filter(
+              (v) =>
+                (v.id === activeVault?.id &&
+                  (displayedSection === 'verify' || visitedVerifyVaultIds.has(v.id))) ||
+                busyVerifyVaultIds.has(v.id)
+            )
+            .map((v) => {
+              const isVisible = displayedSection === 'verify' && activeVault?.id === v.id;
+              return (
+                <div key={`verify-${v.id}`} className={isVisible ? '' : 'hidden'}>
+                  <RestoreVerifyView
+                    vault={v}
+                    spotCheckSampleLimit={settings.spotCheckSampleLimit}
+                    initialTab={isVisible ? initialVerifyTab : null}
+                    onConsumeInitialTab={() => setInitialVerifyTab(null)}
+                    onRebuildIndex={() => void handleStartScan(true)}
+                    onBusyChange={(busy) => handleVerifyBusyChange(v.id, busy)}
+                    onDatabaseImported={async () => {
+                      await loadVaults();
+                      await refreshAll();
+                    }}
+                  />
+                </div>
+              );
+            })}
         </main>
 
         {/* Floating Scan Progress / Result Toast (top-right, below toolbar so controls are never blocked) */}
@@ -1691,12 +1795,16 @@ function SidebarItem({
   icon,
   label,
   badge,
+  running,
+  runningLabel,
   active,
   onClick
 }: {
   icon: React.ReactNode;
   label: string;
   badge?: number;
+  running?: boolean;
+  runningLabel?: string;
   active: boolean;
   onClick: () => void;
 }) {
@@ -1714,14 +1822,26 @@ function SidebarItem({
         {icon}
         {label}
       </span>
-      {badge !== undefined && badge > 0 && (
+      {running ? (
         <span
-          className={`inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[11px] font-medium leading-none tabular-nums ${
-            active ? 'accent-soft-bg' : 'bg-slate-900/6 text-slate-600'
+          className={`inline-flex h-[18px] shrink-0 items-center gap-1 rounded-full px-1.5 text-[10px] font-medium leading-none ${
+            active ? 'bg-white/20 text-current' : 'bg-emerald-500/12 text-emerald-700'
           }`}
         >
-          {badge}
+          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+          {runningLabel ?? '运行中'}
         </span>
+      ) : (
+        badge !== undefined &&
+        badge > 0 && (
+          <span
+            className={`inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[11px] font-medium leading-none tabular-nums ${
+              active ? 'accent-soft-bg' : 'bg-slate-900/6 text-slate-600'
+            }`}
+          >
+            {badge}
+          </span>
+        )
       )}
     </button>
   );

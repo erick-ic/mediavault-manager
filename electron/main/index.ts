@@ -5,7 +5,6 @@ import {
   ipcMain,
   nativeImage,
   nativeTheme,
-  net,
   protocol,
   safeStorage,
   shell,
@@ -13,7 +12,7 @@ import {
 } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { Readable } from 'node:stream';
 import type {
   AppSettings,
   CreateVaultInput,
@@ -31,8 +30,10 @@ import {
 } from './scanner/cipherMatcher';
 import {
   formatCipherManifestMarkdown,
-  generateCipherChangeBatch
+  generateCipherChangeBatch,
+  stageBatchUploadDirectory
 } from './scanner/cipherScanner';
+import { isHeifExt, transcodeHeicToJpegBuffer } from './scanner/mediaProcessor';
 import { PlainMediaScanner } from './scanner/plainScanner';
 import { KeyStore } from './security/keyStore';
 import { safeLog } from './security/logger';
@@ -54,9 +55,11 @@ import {
   permanentlyDeleteCloudOrMissingMedia,
   previewOffloadMedia
 } from './vault/mediaOffload';
+import { importFilesIntoVault } from './vault/mediaImport';
 import { inspectVaultStatus } from './vault/vaultManager';
 import { autoPlaceDownloadedCipherFiles } from './verifier/cipherPlacer';
 import {
+  analyzeDownloadedCloudFilesForDeletion,
   generateCloudAuditPlan,
   verifyDownloadedCloudSamples
 } from './verifier/cloudAudit';
@@ -94,6 +97,7 @@ let thumbStore: EncryptedThumbnailStore;
 let scanner: PlainMediaScanner;
 let statusPollTimer: NodeJS.Timeout | null = null;
 const lastLockStates = new Map<string, VaultLockState>();
+const lastReadOnlyStates = new Map<string, boolean>();
 const recentExportedPaths = new Set<string>();
 const queueRevealExpiresAt = new Map<string, number>();
 
@@ -282,23 +286,105 @@ function registerProtocols(): void {
       }
 
       const fullPath = path.join(vault.mountPointPath, item.relativePath);
-      if (!fs.existsSync(fullPath)) {
+      const stat = await fs.promises.stat(fullPath).catch(() => null);
+      if (!stat || !stat.isFile()) {
         return new Response('Missing File', { status: 404 });
       }
 
-      const fileUrl = pathToFileURL(fullPath).toString();
-      const response = await net.fetch(fileUrl, { headers: request.headers });
-      const headers = new Headers(response.headers);
-      const explicitMime = MIME_BY_EXT[item.mimeExt.toLowerCase()];
-      if (explicitMime) {
-        headers.set('Content-Type', explicitMime);
+      // Chromium cannot decode image/heic natively; transcode on-the-fly via macOS sips
+      if (process.platform === 'darwin' && isHeifExt(item.mimeExt)) {
+        const jpegBuf = await transcodeHeicToJpegBuffer(fullPath, { quality: 90 });
+        if (jpegBuf) {
+          return new Response(new Uint8Array(jpegBuf), {
+            status: 200,
+            headers: {
+              'Content-Type': 'image/jpeg',
+              'Cache-Control': 'no-store, max-age=0'
+            }
+          });
+        }
       }
-      headers.set('Cache-Control', 'no-store, max-age=0');
 
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers
+      const fileSize = stat.size;
+      const contentType = MIME_BY_EXT[item.mimeExt.toLowerCase()] ?? 'application/octet-stream';
+      const rangeHeader = request.headers.get('range');
+
+      const createAbortableWebStream = (start?: number, end?: number) => {
+        const nodeStream = fs.createReadStream(
+          fullPath,
+          start !== undefined && end !== undefined ? { start, end } : undefined
+        );
+        const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+        const reader = webStream.getReader();
+        return new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                controller.close();
+              } else {
+                controller.enqueue(value);
+              }
+            } catch {
+              nodeStream.destroy();
+              controller.close();
+            }
+          },
+          cancel() {
+            nodeStream.destroy();
+            void reader.cancel().catch(() => {});
+          }
+        });
+      };
+
+      if (rangeHeader && fileSize > 0) {
+        const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+        if (!match) {
+          return new Response('Range Not Satisfiable', {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${fileSize}` }
+          });
+        }
+
+        let start: number;
+        let end: number;
+        if (match[1] === '' && match[2] !== '') {
+          const suffix = Number(match[2]);
+          start = Math.max(0, fileSize - suffix);
+          end = fileSize - 1;
+        } else {
+          start = match[1] ? Number(match[1]) : 0;
+          end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+        }
+
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= fileSize) {
+          return new Response('Range Not Satisfiable', {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${fileSize}` }
+          });
+        }
+
+        const chunkSize = end - start + 1;
+        return new Response(createAbortableWebStream(start, end), {
+          status: 206,
+          headers: {
+            'Content-Type': contentType,
+            'Content-Length': String(chunkSize),
+            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'no-store, max-age=0'
+          }
+        });
+      }
+
+      return new Response(createAbortableWebStream(), {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': String(fileSize),
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store, max-age=0'
+        }
       });
     } catch {
       return new Response('Error', { status: 500 });
@@ -329,8 +415,29 @@ function registerIpcHandlers(): void {
     const vaults = db.listVaults().map(inspectVaultStatus);
     for (const v of vaults) {
       lastLockStates.set(v.id, v.lockState);
+      lastReadOnlyStates.set(v.id, Boolean(v.isReadOnlyMount));
     }
     return vaults;
+  });
+
+  ipcMain.handle('vault:mount-prefixes', () => {
+    const fuseTPrefix = `${path.join(
+      app.getPath('home'),
+      'Library',
+      'Application Support',
+      'Cryptomator',
+      'mnt'
+    )}/`;
+    const webdavPrefix = '/Volumes/';
+    const fuseTInstalled =
+      fs.existsSync('/Library/Application Support/fuse-t') ||
+      fs.existsSync('/usr/local/lib/libfuse-t.dylib');
+    return {
+      fuseTPrefix,
+      webdavPrefix,
+      defaultPrefix: fuseTInstalled ? fuseTPrefix : webdavPrefix,
+      fuseTInstalled
+    };
   });
 
   ipcMain.handle('vault:add', (_evt, input: CreateVaultInput): VaultWithStatus => {
@@ -356,6 +463,7 @@ function registerIpcHandlers(): void {
     thumbStore.clearMemoryCache();
     db.vacuum();
     lastLockStates.delete(vaultId);
+    lastReadOnlyStates.delete(vaultId);
     safeLog.info('Vault', 'Removed vault and cleaned up encrypted artifacts', {
       deletedThumbs
     });
@@ -399,6 +507,23 @@ function registerIpcHandlers(): void {
     if (result.canceled) return [];
     return result.filePaths;
   });
+
+  ipcMain.handle('dialog:pick-import-media', async (_evt, title: string): Promise<string[]> => {
+    if (!mainWindow) return [];
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title,
+      properties: ['openFile', 'openDirectory', 'multiSelections']
+    });
+    if (result.canceled) return [];
+    return result.filePaths;
+  });
+
+  ipcMain.handle(
+    'vault:import-media',
+    async (_evt, vaultId: string, sourcePaths: string[], targetSubDir?: string) => {
+      return importFilesIntoVault(db, vaultId, sourcePaths, targetSubDir);
+    }
+  );
 
   ipcMain.handle('shell:reveal-media', (_evt, vaultId: string, mediaId: string): boolean => {
     const vault = db.getVault(vaultId);
@@ -563,6 +688,19 @@ function registerIpcHandlers(): void {
     return result.filePath;
   });
 
+  ipcMain.handle('batch:stage-upload-dir', async (_evt, batchId: string) => {
+    const downloadsDir = app.getPath('downloads');
+    const result = await stageBatchUploadDirectory(
+      db,
+      batchId,
+      downloadsDir,
+      assertExportPathOutsideVaults
+    );
+    recentExportedPaths.add(result.stagingDir);
+    shell.showItemInFolder(result.stagingDir);
+    return result;
+  });
+
   ipcMain.handle('shell:reveal-exported-file', (_evt, filePath: string): boolean => {
     if (!recentExportedPaths.has(filePath) || !fs.existsSync(filePath)) return false;
     shell.showItemInFolder(filePath);
@@ -711,6 +849,16 @@ function registerIpcHandlers(): void {
           activeCloudAudits.delete(vaultId);
         }
       }
+    }
+  );
+
+  ipcMain.handle(
+    'verify:cloud-delete-analyze',
+    async (_evt, vaultId: string, sourcePaths: string[]) => {
+      const settings = db.getSettings();
+      return analyzeDownloadedCloudFilesForDeletion(db, vaultId, sourcePaths, {
+        concurrency: Math.max(4, settings.scanConcurrency)
+      });
     }
   );
 
@@ -956,10 +1104,13 @@ function registerIpcHandlers(): void {
 }
 
 function handleLockTransition(vaultStatus: VaultWithStatus): void {
-  const prev = lastLockStates.get(vaultStatus.id);
-  if (prev !== vaultStatus.lockState) {
+  const prevLock = lastLockStates.get(vaultStatus.id);
+  const prevReadOnly = lastReadOnlyStates.get(vaultStatus.id);
+  const nextReadOnly = Boolean(vaultStatus.isReadOnlyMount);
+  if (prevLock !== vaultStatus.lockState || prevReadOnly !== nextReadOnly) {
     lastLockStates.set(vaultStatus.id, vaultStatus.lockState);
-    if (vaultStatus.lockState !== 'unlocked') {
+    lastReadOnlyStates.set(vaultStatus.id, nextReadOnly);
+    if (prevLock !== vaultStatus.lockState && vaultStatus.lockState !== 'unlocked') {
       scanner.pause(vaultStatus.id);
       thumbStore.clearMemoryCache();
       safeLog.info('VaultMonitor', 'Vault locked; hid gallery and purged memory cache', {

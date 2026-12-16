@@ -5,7 +5,9 @@ import type {
   CloudAuditPlan,
   CloudAuditProgress,
   CloudAuditTargetItem,
-  CloudAuditVerifyResult
+  CloudAuditVerifyResult,
+  CloudDeleteAnalysisItem,
+  CloudDeleteAnalysisResult
 } from '../../../shared/types';
 import { isCriticalCipherMeta } from '../scanner/cipherMeta';
 import { shouldIgnoreEntry } from '../scanner/mediaProcessor';
@@ -57,6 +59,17 @@ function collectCloudCipherFiles(dir: string, out: string[]): void {
       out.push(full);
     }
   }
+}
+
+function filterValidSnapshotEntries(
+  rawEntries: Map<string, SnapshotEntryLite>
+): Map<string, SnapshotEntryLite> {
+  const filtered = new Map<string, SnapshotEntryLite>();
+  for (const [relPath, entry] of rawEntries.entries()) {
+    if (shouldIgnoreEntry(path.posix.basename(relPath))) continue;
+    filtered.set(relPath, entry);
+  }
+  return filtered;
 }
 
 function computeCoverageStats(
@@ -133,7 +146,7 @@ export function generateCloudAuditPlan(
   }
 
   const latest = snapshots[0];
-  const entries = db.getSnapshotEntriesMap(latest.snapshotId);
+  const entries = filterValidSnapshotEntries(db.getSnapshotEntriesMap(latest.snapshotId));
   const auditMap = db.getCloudAuditMap(vaultId);
   const stats = computeCoverageStats(entries, auditMap);
 
@@ -333,7 +346,7 @@ export async function verifyDownloadedCloudSamples(
   }
 
   const latest = snapshots[0];
-  const entries = db.getSnapshotEntriesMap(latest.snapshotId);
+  const entries = filterValidSnapshotEntries(db.getSnapshotEntriesMap(latest.snapshotId));
   const skeletonOnly = Boolean(options?.skeletonOnly);
 
   const isUnlocked = inspectVaultStatus(vault).lockState === 'unlocked';
@@ -592,6 +605,403 @@ export async function verifyDownloadedCloudSamples(
     skeletonMissingPaths,
     items,
     updatedCoveragePercent: updatedStats.coveragePercent,
+    checkedAt: new Date().toISOString()
+  };
+}
+
+/**
+ * Analyzes arbitrary files/folders downloaded from Baidu Netdisk and classifies each file
+ * into `keep` (strictly forbidden to delete), `safe_to_delete` (exact SHA-256 match to a
+ * superseded/deleted historical cipher absent from current baseline, pending batch,
+ * cloud-archived table, and local vault), or `unknown` (requires manual check).
+ */
+export async function analyzeDownloadedCloudFilesForDeletion(
+  db: VaultDatabase,
+  vaultId: string,
+  sourcePaths: string[],
+  options?: { concurrency?: number }
+): Promise<CloudDeleteAnalysisResult> {
+  const startedAt = Date.now();
+  const vault = db.getVault(vaultId);
+  if (!vault) throw new Error('保险库不存在');
+
+  const snapshots = db.listConfirmedSnapshots(vaultId);
+  const latest = snapshots[0] ?? null;
+  const latestEntries = latest
+    ? filterValidSnapshotEntries(db.getSnapshotEntriesMap(latest.snapshotId))
+    : new Map<string, SnapshotEntryLite>();
+
+  const pendingBatch = db
+    .listChangeBatches(vaultId)
+    .find((b) => b.status === 'pending_upload');
+  const pendingEntries = pendingBatch
+    ? filterValidSnapshotEntries(db.getSnapshotEntriesMap(pendingBatch.targetSnapshotId))
+    : new Map<string, SnapshotEntryLite>();
+
+  const offloadedMap = db.getOffloadedCiphersMap(vaultId);
+  const historicalBySha = db.getHistoricalCipherLookup(vaultId);
+
+  const isUnlocked = inspectVaultStatus(vault).lockState === 'unlocked';
+  const plainNameMap = isUnlocked ? db.getCipherToPlainNameMap(vaultId) : new Map<string, string>();
+
+  // Index latest baseline by SHA-256 and basename
+  const latestBySha = new Map<string, SnapshotEntryLite[]>();
+  const latestByBaseName = new Map<string, SnapshotEntryLite[]>();
+  for (const [relPath, entry] of latestEntries.entries()) {
+    const isMeta = entry.isCriticalMeta || isCriticalCipherMeta(relPath);
+    const enriched: SnapshotEntryLite = { ...entry, isCriticalMeta: isMeta };
+    const shaList = latestBySha.get(entry.cipherSha256) ?? [];
+    shaList.push(enriched);
+    latestBySha.set(entry.cipherSha256, shaList);
+
+    const base = path.posix.basename(relPath);
+    const nameList = latestByBaseName.get(base) ?? [];
+    nameList.push(enriched);
+    latestByBaseName.set(base, nameList);
+  }
+
+  // Index pending batch by SHA-256
+  const pendingBySha = new Map<string, SnapshotEntryLite[]>();
+  for (const [relPath, entry] of pendingEntries.entries()) {
+    const isMeta = entry.isCriticalMeta || isCriticalCipherMeta(relPath);
+    const shaList = pendingBySha.get(entry.cipherSha256) ?? [];
+    shaList.push({ ...entry, isCriticalMeta: isMeta });
+    pendingBySha.set(entry.cipherSha256, shaList);
+  }
+
+  // Index offloaded ciphers by SHA-256 as extra safety net
+  const offloadedBySha = new Map<string, { cipherRelPath: string; fileSize: number }>();
+  for (const [relPath, info] of offloadedMap.entries()) {
+    if (info.cipherSha256) {
+      offloadedBySha.set(info.cipherSha256, {
+        cipherRelPath: relPath,
+        fileSize: info.fileSize
+      });
+    }
+  }
+
+  // Collect candidate files from selected files/directories
+  const rawPaths: string[] = [];
+  for (const p of sourcePaths) {
+    if (!fs.existsSync(p)) continue;
+    const stat = fs.statSync(p);
+    if (stat.isDirectory()) {
+      collectCloudCipherFiles(p, rawPaths);
+    } else if (stat.isFile()) {
+      const base = path.basename(p);
+      if (!shouldIgnoreEntry(base)) {
+        rawPaths.push(p);
+      }
+    }
+  }
+
+  const candidates: Array<{ srcPath: string; fileName: string; size: number }> = [];
+  for (const srcPath of rawPaths) {
+    try {
+      const st = fs.statSync(srcPath);
+      candidates.push({ srcPath, fileName: path.basename(srcPath), size: st.size });
+    } catch {
+      // Skip unreadable
+    }
+  }
+
+  const pickBestMatch = (
+    list: SnapshotEntryLite[] | undefined,
+    actualSize: number,
+    normalizedName: string
+  ): SnapshotEntryLite | null => {
+    if (!list || list.length === 0) return null;
+    const sizeMatches = list.filter((e) => e.fileSize === actualSize);
+    if (sizeMatches.length === 0) return null;
+    return (
+      sizeMatches.find((e) => path.posix.basename(e.cipherRelPath) === normalizedName) ??
+      sizeMatches[0]
+    );
+  };
+
+  const results: CloudDeleteAnalysisItem[] = new Array(candidates.length);
+  const concurrency = Math.max(1, Math.min(8, options?.concurrency ?? 4));
+  let cursor = 0;
+
+  const worker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= candidates.length) break;
+
+      const { srcPath, fileName, size } = candidates[idx];
+      const normalizedName = normalizeDownloadedBaseName(fileName);
+      const conflictStrippedName = normalizedName.replace(/_\d{8}_\d{6}(?=\.[^.]+$)/, '');
+      const hasConflictTimestamp = conflictStrippedName !== normalizedName;
+
+      // 0. Baidu Netdisk sync conflict timestamp copies (e.g. `xxx_20261215_143317.c9r`)
+      // Cryptomator can never read files with appended `_YYYYMMDD_HHMMSS`; never mark them `keep`.
+      if (hasConflictTimestamp) {
+        const canonicalLatest = latestByBaseName.get(conflictStrippedName);
+        if (canonicalLatest && canonicalLatest.length > 0) {
+          results[idx] = {
+            sourceFileName: fileName,
+            actualSize: size,
+            verdict: 'safe_to_delete',
+            matchedCipherRelPath: canonicalLatest[0].cipherRelPath,
+            matchedPlainName: plainNameMap.get(canonicalLatest[0].cipherRelPath) ?? null,
+            deletedInBatchNumber: null,
+            reason: `百度网盘同步冲突副本（带时间戳后缀），正版密文 ${canonicalLatest[0].cipherRelPath} 已在最新基准中，Cryptomator 无法识别此副本，可安全从网盘删除`
+          };
+        } else {
+          results[idx] = {
+            sourceFileName: fileName,
+            actualSize: size,
+            verdict: 'unknown',
+            matchedCipherRelPath: null,
+            matchedPlainName: null,
+            deletedInBatchNumber: null,
+            reason:
+              '检测到百度网盘同步冲突时间戳后缀（_YYYYMMDD_HHMMSS），未在最新基准中找到对应正版文件，请核实后再决定是否删除'
+          };
+        }
+        continue;
+      }
+
+      let actualSha: string | null = null;
+      try {
+        actualSha = await sha256File(srcPath);
+      } catch {
+        results[idx] = {
+          sourceFileName: fileName,
+          actualSize: size,
+          verdict: 'unknown',
+          matchedCipherRelPath: null,
+          matchedPlainName: null,
+          deletedInBatchNumber: null,
+          reason: '本地文件读取失败，无法计算 SHA-256，请核实后再处理'
+        };
+        continue;
+      }
+
+      // 1. Check latest confirmed baseline
+      const latestHit = pickBestMatch(latestBySha.get(actualSha), size, normalizedName);
+      if (latestHit) {
+        const isMeta = latestHit.isCriticalMeta || isCriticalCipherMeta(latestHit.cipherRelPath);
+        const isOffloaded = offloadedMap.has(latestHit.cipherRelPath);
+        results[idx] = {
+          sourceFileName: fileName,
+          actualSize: size,
+          verdict: 'keep',
+          keepReason: isMeta
+            ? 'critical_meta'
+            : isOffloaded
+              ? 'cloud_archived'
+              : 'active_local',
+          matchedCipherRelPath: latestHit.cipherRelPath,
+          matchedPlainName: plainNameMap.get(latestHit.cipherRelPath) ?? null,
+          deletedInBatchNumber: null,
+          reason: isMeta
+            ? '关键保险库元数据（主密钥或目录树），严禁从网盘删除'
+            : isOffloaded
+              ? '已云端归档文件（本地空间已释放，仅云端保留原件），严禁从网盘删除'
+              : '当前最新基准中的活跃文件，严禁从网盘删除'
+        };
+        continue;
+      }
+
+      // 2. Check active pending upload batch
+      const pendingHit = pickBestMatch(pendingBySha.get(actualSha), size, normalizedName);
+      if (pendingHit) {
+        results[idx] = {
+          sourceFileName: fileName,
+          actualSize: size,
+          verdict: 'keep',
+          keepReason: 'pending_batch',
+          matchedCipherRelPath: pendingHit.cipherRelPath,
+          matchedPlainName: plainNameMap.get(pendingHit.cipherRelPath) ?? null,
+          deletedInBatchNumber: null,
+          reason: `属于待确认上传批次 #${pendingBatch?.batchNumber ?? ''} 的新增/修改文件，请保留`
+        };
+        continue;
+      }
+
+      // 3. Extra safety net: offloaded_ciphers table
+      const offloadedHit = offloadedBySha.get(actualSha);
+      if (offloadedHit && offloadedHit.fileSize === size) {
+        results[idx] = {
+          sourceFileName: fileName,
+          actualSize: size,
+          verdict: 'keep',
+          keepReason: 'cloud_archived',
+          matchedCipherRelPath: offloadedHit.cipherRelPath,
+          matchedPlainName: plainNameMap.get(offloadedHit.cipherRelPath) ?? null,
+          deletedInBatchNumber: null,
+          reason: '已云端归档文件（本地空间已释放），严禁从网盘删除'
+        };
+        continue;
+      }
+
+      // 4. Check historical snapshots / deleted diffs
+      const histHit = historicalBySha.get(actualSha);
+      if (histHit && histHit.fileSize === size) {
+        // Double-check local vault disk by exact SHA-256 (not size alone, since a modified
+        // file at the same path can keep the exact same byte size)
+        const localCipherFull = path.join(vault.cipherRootPath, histHit.cipherRelPath);
+        let stillExistsLocally = false;
+        try {
+          if (fs.existsSync(localCipherFull)) {
+            const localSt = fs.statSync(localCipherFull);
+            if (localSt.isFile() && localSt.size === size) {
+              const localSha = await sha256File(localCipherFull);
+              if (localSha === actualSha) {
+                stillExistsLocally = true;
+              }
+            }
+          }
+        } catch {
+          // ignore fs errors
+        }
+
+        if (stillExistsLocally) {
+          results[idx] = {
+            sourceFileName: fileName,
+            actualSize: size,
+            verdict: 'keep',
+            keepReason: 'active_local',
+            matchedCipherRelPath: histHit.cipherRelPath,
+            matchedPlainName: plainNameMap.get(histHit.cipherRelPath) ?? null,
+            deletedInBatchNumber: null,
+            reason: '该密文与本地保险库现存文件 SHA-256 完全一致，请勿从网盘删除'
+          };
+          continue;
+        }
+
+        if (histHit.isCriticalMeta || isCriticalCipherMeta(histHit.cipherRelPath)) {
+          results[idx] = {
+            sourceFileName: fileName,
+            actualSize: size,
+            verdict: 'unknown',
+            matchedCipherRelPath: histHit.cipherRelPath,
+            matchedPlainName: null,
+            deletedInBatchNumber: histHit.deletedInBatchNumber,
+            reason: '属于历史关键元数据旧版本，建议确认最新基准完好后再决定是否清理'
+          };
+          continue;
+        }
+
+        // If the same relative path still exists in the latest baseline (with a newer SHA-256),
+        // this downloaded copy is an outdated version — do NOT tell the user to delete the canonical file!
+        if (latestEntries.has(histHit.cipherRelPath)) {
+          const isDuplicateSuffixCopy = normalizedName !== fileName;
+          if (isDuplicateSuffixCopy) {
+            results[idx] = {
+              sourceFileName: fileName,
+              actualSize: size,
+              verdict: 'safe_to_delete',
+              matchedCipherRelPath: histHit.cipherRelPath,
+              matchedPlainName: plainNameMap.get(histHit.cipherRelPath) ?? null,
+              deletedInBatchNumber: histHit.deletedInBatchNumber,
+              reason: `该文件为历史旧版本的重名副本（最新正版 ${histHit.cipherRelPath} 已在基准中），可安全从网盘删除`
+            };
+          } else {
+            results[idx] = {
+              sourceFileName: fileName,
+              actualSize: size,
+              verdict: 'unknown',
+              matchedCipherRelPath: histHit.cipherRelPath,
+              matchedPlainName: plainNameMap.get(histHit.cipherRelPath) ?? null,
+              deletedInBatchNumber: histHit.deletedInBatchNumber,
+              reason: `网盘该文件为历史旧版本（SHA-256 与最新基准 ${histHit.cipherRelPath} 不一致），请勿直接删除，建议从本地重传并覆盖原文件`
+            };
+          }
+          continue;
+        }
+
+        results[idx] = {
+          sourceFileName: fileName,
+          actualSize: size,
+          verdict: 'safe_to_delete',
+          matchedCipherRelPath: histHit.cipherRelPath,
+          matchedPlainName: null,
+          deletedInBatchNumber: histHit.deletedInBatchNumber,
+          reason: histHit.deletedInBatchNumber
+            ? `已在批次 #${histHit.deletedInBatchNumber} 中删除/替换，且不在当前基准、云端归档与本地目录中，可安全从网盘删除`
+            : '为历史批次中已过期/已删除的旧密文，不在当前基准、云端归档与本地目录中，可安全从网盘删除'
+        };
+        continue;
+      }
+
+      // 5. Same basename in latest baseline, but SHA-256 / size mismatch
+      const sameNameLatest =
+        latestByBaseName.get(fileName) ?? latestByBaseName.get(normalizedName);
+      if (sameNameLatest && sameNameLatest.length > 0) {
+        results[idx] = {
+          sourceFileName: fileName,
+          actualSize: size,
+          verdict: 'unknown',
+          matchedCipherRelPath: sameNameLatest[0].cipherRelPath,
+          matchedPlainName: plainNameMap.get(sameNameLatest[0].cipherRelPath) ?? null,
+          deletedInBatchNumber: null,
+          reason: `文件名与当前最新基准中的 ${sameNameLatest[0].cipherRelPath} 同名，但大小或 SHA-256 不一致（可能是网盘旧版本或传输损坏，请勿盲目删除）`
+        };
+        continue;
+      }
+
+      // 6. Completely unknown
+      results[idx] = {
+        sourceFileName: fileName,
+        actualSize: size,
+        verdict: 'unknown',
+        matchedCipherRelPath: null,
+        matchedPlainName: null,
+        deletedInBatchNumber: null,
+        reason:
+          '未在本保险库的任何历史快照或归档记录中查到该文件（可能属于其他保险库、尚未纳入批次的新文件，或非本库密文），请核实后再处理'
+      };
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, candidates.length)) }, () => worker())
+  );
+
+  let keepCount = 0;
+  let safeToDeleteCount = 0;
+  let safeToDeleteBytes = 0;
+  let unknownCount = 0;
+  for (const item of results) {
+    if (item.verdict === 'keep') keepCount += 1;
+    else if (item.verdict === 'safe_to_delete') {
+      safeToDeleteCount += 1;
+      safeToDeleteBytes += item.actualSize;
+    } else {
+      unknownCount += 1;
+    }
+  }
+
+  const rank: Record<CloudDeleteAnalysisItem['verdict'], number> = {
+    safe_to_delete: 0,
+    unknown: 1,
+    keep: 2
+  };
+  results.sort((a, b) => {
+    if (rank[a.verdict] !== rank[b.verdict]) return rank[a.verdict] - rank[b.verdict];
+    return b.actualSize - a.actualSize;
+  });
+
+  safeLog.info('CloudAudit', 'Completed cloud deletion analysis', {
+    vaultId,
+    totalScanned: results.length,
+    keepCount,
+    safeToDeleteCount,
+    unknownCount
+  });
+
+  return {
+    baselineBatchNumber: latest?.batchNumber ?? null,
+    totalScanned: results.length,
+    keepCount,
+    safeToDeleteCount,
+    safeToDeleteBytes,
+    unknownCount,
+    durationMs: Math.max(1, Date.now() - startedAt),
+    items: results,
     checkedAt: new Date().toISOString()
   };
 }

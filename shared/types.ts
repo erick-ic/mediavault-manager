@@ -20,6 +20,7 @@ export interface VaultRecord {
 
 export interface VaultWithStatus extends VaultRecord {
   lockState: VaultLockState;
+  isReadOnlyMount?: boolean;
   cipherRootExists: boolean;
   hasVaultConfigFile: boolean;
 }
@@ -35,6 +36,24 @@ export interface UpdateVaultInput {
   name: string;
   cipherRootPath: string;
   mountPointPath: string;
+}
+
+export interface MountPrefixDefaults {
+  fuseTPrefix: string;
+  webdavPrefix: string;
+  defaultPrefix: string;
+  fuseTInstalled: boolean;
+}
+
+export interface ImportMediaResult {
+  importedCount: number;
+  renamedCount: number;
+  skippedDuplicateCount: number;
+  skippedIgnoredCount: number;
+  failedCount: number;
+  firstError?: string;
+  totalBytes: number;
+  targetSubDir: string;
 }
 
 export interface TagRecord {
@@ -367,6 +386,22 @@ export interface CreateChangeBatchResult {
   message: string;
 }
 
+export interface BatchUploadStagingResult {
+  stagingDir: string;
+  batchNumber: number;
+  stagedCount: number;
+  addedStagedCount: number;
+  modifiedStagedCount: number;
+  splitByDiffType: boolean;
+  addedDirName: string | null;
+  modifiedDirName: string | null;
+  clonedCount: number;
+  copiedCount: number;
+  missingCount: number;
+  deletedCount: number;
+  totalBytes: number;
+}
+
 export interface ConfirmedSnapshotInfo {
   snapshotId: string;
   batchId: string;
@@ -566,6 +601,37 @@ export interface CloudAuditVerifyResult {
   checkedAt: string;
 }
 
+export type CloudDeleteVerdict = 'keep' | 'safe_to_delete' | 'unknown';
+
+export type CloudKeepReason =
+  | 'critical_meta'
+  | 'cloud_archived'
+  | 'active_local'
+  | 'pending_batch';
+
+export interface CloudDeleteAnalysisItem {
+  sourceFileName: string;
+  actualSize: number;
+  verdict: CloudDeleteVerdict;
+  keepReason?: CloudKeepReason;
+  matchedCipherRelPath: string | null;
+  matchedPlainName: string | null;
+  deletedInBatchNumber: number | null;
+  reason: string;
+}
+
+export interface CloudDeleteAnalysisResult {
+  baselineBatchNumber: number | null;
+  totalScanned: number;
+  keepCount: number;
+  safeToDeleteCount: number;
+  safeToDeleteBytes: number;
+  unknownCount: number;
+  durationMs: number;
+  items: CloudDeleteAnalysisItem[];
+  checkedAt: string;
+}
+
 export type AutoPlaceItemStatus = 'placed' | 'already_exists' | 'unmatched' | 'corrupted';
 
 export interface AutoPlaceItemResult {
@@ -665,10 +731,17 @@ export interface MediaVaultAPI {
   removeVault: (vaultId: string) => Promise<void>;
   reorderVaults: (orderedIds: string[]) => Promise<void>;
   refreshVaultStatus: (vaultId: string) => Promise<VaultWithStatus>;
+  getMountPrefixDefaults: () => Promise<MountPrefixDefaults>;
 
   // Directory picker & Finder integration
   pickDirectory: (title: string) => Promise<string | null>;
   pickCipherFiles: (title: string) => Promise<string[]>;
+  pickImportMediaFiles: (title: string) => Promise<string[]>;
+  importFilesToVault: (
+    vaultId: string,
+    sourcePaths: string[],
+    targetSubDir?: string
+  ) => Promise<ImportMediaResult>;
   revealMediaInFinder: (vaultId: string, mediaId: string) => Promise<boolean>;
   openMediaWithSystemPlayer: (vaultId: string, mediaId: string) => Promise<boolean>;
   revealCipherRootInFinder: (vaultId: string) => Promise<boolean>;
@@ -705,6 +778,7 @@ export interface MediaVaultAPI {
   confirmChangeBatchUploaded: (batchId: string, userNote?: string) => Promise<ChangeBatchSummary>;
   cancelChangeBatch: (batchId: string) => Promise<ChangeBatchSummary>;
   exportBatchCipherManifest: (batchId: string) => Promise<string | null>;
+  stageBatchUploadDir: (batchId: string) => Promise<BatchUploadStagingResult>;
   revealCipherFileInFinder: (vaultId: string, cipherRelPath: string) => Promise<boolean>;
   revealExportedFileInFinder: (filePath: string) => Promise<boolean>;
 
@@ -731,6 +805,10 @@ export interface MediaVaultAPI {
   ) => Promise<CloudAuditVerifyResult>;
   cancelCloudAudit: (vaultId: string) => Promise<boolean>;
   onCloudAuditProgress: (callback: (progress: CloudAuditProgress) => void) => () => void;
+  analyzeCloudFilesForDeletion: (
+    vaultId: string,
+    sourcePaths: string[]
+  ) => Promise<CloudDeleteAnalysisResult>;
   spotCheckRestoredMedia: (
     vaultId: string,
     unlockedDir: string,

@@ -113,12 +113,12 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
 
         {children && <div className="mt-4">{children}</div>}
 
-        <div className="mt-5 flex justify-center gap-2.5">
+        <div className="mt-5 flex items-center justify-center gap-4 border-t border-slate-900/[0.06] pt-4">
           <button
             type="button"
             disabled={busy}
             onClick={onCancel}
-            className="btn-base btn-secondary"
+            className="btn-base btn-secondary min-w-[104px] justify-center px-4"
           >
             <X className="h-3.5 w-3.5" />
             {cancelLabel}
@@ -127,7 +127,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
             type="button"
             disabled={busy}
             onClick={() => void onConfirm()}
-            className={`btn-base ${cfg.confirmBtnClass}`}
+            className={`btn-base ${cfg.confirmBtnClass} min-w-[120px] justify-center px-4`}
           >
             <Check className="h-3.5 w-3.5" />
             {busy ? busyLabel : confirmLabel}

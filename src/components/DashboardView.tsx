@@ -103,7 +103,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     totalActive > 0 ? Math.min(100, Math.round((stats.backedUpCount / totalActive) * 100)) : 0;
   const photoPercent =
     totalActive > 0 ? Math.min(100, Math.round((stats.photoCount / totalActive) * 100)) : 0;
-  const videoPercent = totalActive > 0 ? Math.max(0, 100 - photoPercent) : 0;
+  const videoPercent =
+    totalActive > 0
+      ? Math.min(100 - photoPercent, Math.round((stats.videoCount / totalActive) * 100))
+      : 0;
+  const filePercent =
+    totalActive > 0 && stats.fileCount > 0 ? Math.max(0, 100 - photoPercent - videoPercent) : 0;
   const inBatchPercent =
     totalActive > 0 ? Math.min(100, Math.round((stats.inBatchCount / totalActive) * 100)) : 0;
 
@@ -257,6 +262,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <ShieldCheck className="h-3 w-3 text-slate-500" />
                 AES-256-GCM 缩略图
               </span>
+              {isUnlocked && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
+                    vault.isReadOnlyMount
+                      ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-700'
+                      : 'border-sky-500/20 bg-sky-500/10 text-sky-700'
+                  }`}
+                >
+                  {vault.isReadOnlyMount ? '只读挂载 · 安全浏览' : '可写挂载 · 完事建议锁定'}
+                </span>
+              )}
             </div>
 
             <h1 className="mt-3 text-[28px] font-bold tracking-tight text-slate-900">
@@ -392,7 +408,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
               <div>
                 <h2 className="text-[13.5px] font-semibold text-slate-900">本地媒体资产结构</h2>
-                <p className="text-[11px] text-slate-500">图片与视频实时占比与容量分布</p>
+                <p className="text-[11px] text-slate-500">图片、视频与文档/压缩包实时占比与容量分布</p>
               </div>
             </div>
             <div className="text-right">
@@ -418,10 +434,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   style={{ width: `${videoPercent}%` }}
                 />
               )}
+              {filePercent > 0 && (
+                <div
+                  className="h-full bg-slate-400/55 transition-all duration-500"
+                  style={{ width: `${filePercent}%` }}
+                />
+              )}
             </div>
 
-            <div className="mt-3 grid grid-cols-3 gap-2 text-center">
-              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2.5 py-2">
+            <div className="mt-3 grid grid-cols-2 gap-2 text-center sm:grid-cols-4">
+              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2 py-2">
                 <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
                   {stats.photoCount}
                 </div>
@@ -430,7 +452,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <span>图片 ({photoPercent}%)</span>
                 </div>
               </div>
-              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2.5 py-2">
+              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2 py-2">
                 <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
                   {stats.videoCount}
                 </div>
@@ -439,7 +461,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <span>视频 ({videoPercent}%)</span>
                 </div>
               </div>
-              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2.5 py-2">
+              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2 py-2">
+                <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
+                  {stats.fileCount}
+                </div>
+                <div className="mt-0.5 flex items-center justify-center gap-1 text-[10.5px] leading-[15px] text-slate-500">
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-slate-400/75" />
+                  <span>文档/包 ({filePercent}%)</span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2 py-2">
                 <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
                   {formatBytes(stats.totalBytes)}
                 </div>

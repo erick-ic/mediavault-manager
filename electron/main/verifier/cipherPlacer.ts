@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AutoPlaceCipherResult, AutoPlaceItemResult } from '../../../shared/types';
+import { shouldIgnoreEntry } from '../scanner/mediaProcessor';
 import { sha256File } from '../security/crypto';
 import { safeLog } from '../security/logger';
 import type { VaultDatabase } from '../storage/database';
@@ -192,6 +193,7 @@ export async function autoPlaceDownloadedCipherFiles(
 function collectC9rFiles(dir: string, out: string[]): void {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const e of entries) {
+    if (shouldIgnoreEntry(e.name)) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
       collectC9rFiles(full, out);

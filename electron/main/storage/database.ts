@@ -1660,6 +1660,95 @@ export class VaultDatabase {
     }));
   }
 
+  /**
+   * Returns a lookup of all historical cipher entries and recorded deleted diffs for this vault,
+   * keyed by cipher_sha256, so downloaded cloud files can be verified against past batches.
+   */
+  getHistoricalCipherLookup(vaultId: string): Map<
+    string,
+    {
+      cipherRelPath: string;
+      fileSize: number;
+      isCriticalMeta: boolean;
+      lastSeenBatchNumber: number | null;
+      deletedInBatchNumber: number | null;
+    }
+  > {
+    const map = new Map<
+      string,
+      {
+        cipherRelPath: string;
+        fileSize: number;
+        isCriticalMeta: boolean;
+        lastSeenBatchNumber: number | null;
+        deletedInBatchNumber: number | null;
+      }
+    >();
+
+    // 1. All historical snapshot entries for this vault (newest batch first)
+    const snapRows = this.db
+      .prepare(
+        `SELECT ce.cipher_rel_path, ce.file_size, ce.cipher_sha256, ce.is_critical_meta,
+                cb.batch_number
+         FROM cipher_entries ce
+         JOIN cipher_snapshots cs ON cs.id = ce.snapshot_id
+         LEFT JOIN change_batches cb ON cb.target_snapshot_id = cs.id
+         WHERE cs.vault_id = ? AND ce.cipher_sha256 IS NOT NULL
+         ORDER BY COALESCE(cb.batch_number, 0) DESC, cs.created_at DESC`
+      )
+      .all(vaultId) as Array<Record<string, unknown>>;
+
+    for (const r of snapRows) {
+      const sha = String(r.cipher_sha256);
+      if (!sha || map.has(sha)) continue;
+      map.set(sha, {
+        cipherRelPath: String(r.cipher_rel_path),
+        fileSize: Number(r.file_size),
+        isCriticalMeta: Boolean(r.is_critical_meta),
+        lastSeenBatchNumber:
+          r.batch_number !== null && r.batch_number !== undefined ? Number(r.batch_number) : null,
+        deletedInBatchNumber: null
+      });
+    }
+
+    // 2. Explicit deleted diffs across confirmed or pending batches
+    const delRows = this.db
+      .prepare(
+        `SELECT d.cipher_rel_path, d.file_size, d.cipher_sha256, d.is_critical_meta,
+                cb.batch_number
+         FROM batch_cipher_diffs d
+         JOIN change_batches cb ON cb.id = d.batch_id
+         WHERE cb.vault_id = ?
+           AND cb.status != 'cancelled'
+           AND d.diff_type = 'deleted'
+           AND d.cipher_sha256 IS NOT NULL
+         ORDER BY cb.batch_number DESC`
+      )
+      .all(vaultId) as Array<Record<string, unknown>>;
+
+    for (const r of delRows) {
+      const sha = String(r.cipher_sha256);
+      if (!sha) continue;
+      const existing = map.get(sha);
+      const delBatch = Number(r.batch_number);
+      if (existing) {
+        if (existing.deletedInBatchNumber === null || delBatch > existing.deletedInBatchNumber) {
+          existing.deletedInBatchNumber = delBatch;
+        }
+      } else {
+        map.set(sha, {
+          cipherRelPath: String(r.cipher_rel_path),
+          fileSize: Number(r.file_size),
+          isCriticalMeta: Boolean(r.is_critical_meta),
+          lastSeenBatchNumber: null,
+          deletedInBatchNumber: delBatch
+        });
+      }
+    }
+
+    return map;
+  }
+
   recordVerification(record: Omit<VerificationHistoryRecord, 'id' | 'createdAt'>): VerificationHistoryRecord {
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();

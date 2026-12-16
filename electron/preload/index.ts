@@ -20,9 +20,13 @@ const api: MediaVaultAPI = {
   removeVault: (vaultId: string) => ipcRenderer.invoke('vault:remove', vaultId),
   reorderVaults: (orderedIds: string[]) => ipcRenderer.invoke('vault:reorder', orderedIds),
   refreshVaultStatus: (vaultId: string) => ipcRenderer.invoke('vault:refresh-status', vaultId),
+  getMountPrefixDefaults: () => ipcRenderer.invoke('vault:mount-prefixes'),
 
   pickDirectory: (title: string) => ipcRenderer.invoke('dialog:pick-directory', title),
   pickCipherFiles: (title: string) => ipcRenderer.invoke('dialog:pick-cipher-files', title),
+  pickImportMediaFiles: (title: string) => ipcRenderer.invoke('dialog:pick-import-media', title),
+  importFilesToVault: (vaultId: string, sourcePaths: string[], targetSubDir?: string) =>
+    ipcRenderer.invoke('vault:import-media', vaultId, sourcePaths, targetSubDir),
   revealMediaInFinder: (vaultId: string, mediaId: string) =>
     ipcRenderer.invoke('shell:reveal-media', vaultId, mediaId),
   openMediaWithSystemPlayer: (vaultId: string, mediaId: string) =>
@@ -70,6 +74,8 @@ const api: MediaVaultAPI = {
   cancelChangeBatch: (batchId: string) => ipcRenderer.invoke('batch:cancel', batchId),
   exportBatchCipherManifest: (batchId: string) =>
     ipcRenderer.invoke('batch:export-manifest', batchId),
+  stageBatchUploadDir: (batchId: string) =>
+    ipcRenderer.invoke('batch:stage-upload-dir', batchId),
   revealCipherFileInFinder: (vaultId: string, cipherRelPath: string) =>
     ipcRenderer.invoke('shell:reveal-cipher-file', vaultId, cipherRelPath),
   revealExportedFileInFinder: (filePath: string) =>
@@ -107,6 +113,8 @@ const api: MediaVaultAPI = {
     ipcRenderer.on('verify:cloud-audit-progress', handler);
     return () => ipcRenderer.removeListener('verify:cloud-audit-progress', handler);
   },
+  analyzeCloudFilesForDeletion: (vaultId: string, sourcePaths: string[]) =>
+    ipcRenderer.invoke('verify:cloud-delete-analyze', vaultId, sourcePaths),
   spotCheckRestoredMedia: (vaultId: string, unlockedDir: string, sampleLimit = 20) =>
     ipcRenderer.invoke('verify:spot-check', vaultId, unlockedDir, sampleLimit),
   onSpotCheckProgress: (callback: (progress: SpotCheckProgress) => void) => {

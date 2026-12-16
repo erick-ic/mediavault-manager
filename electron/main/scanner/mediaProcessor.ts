@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import type { MediaType } from '../../../shared/types';
@@ -66,6 +68,9 @@ const IGNORED_NAMES = new Set([
   '.Trashes',
   '.fseventsd',
   '.TemporaryItems',
+  '.DocumentRevisions-V100',
+  '.AppleDouble',
+  '.localized',
   'Icon\r',
   'Thumbs.db',
   'desktop.ini'
@@ -74,6 +79,21 @@ const IGNORED_NAMES = new Set([
 export function shouldIgnoreEntry(name: string): boolean {
   if (IGNORED_NAMES.has(name)) return true;
   if (name.startsWith('._')) return true;
+  const lower = name.toLowerCase();
+  // Ignore Baidu Netdisk & download client temporary progress files
+  if (
+    lower.includes('.baiduyun.') ||
+    lower.endsWith('.downloading') ||
+    lower.endsWith('.download') ||
+    lower.endsWith('.crdownload') ||
+    lower.endsWith('.part') ||
+    lower.endsWith('.tmp') ||
+    lower.endsWith('.aria2') ||
+    lower.endsWith('.td') ||
+    lower.endsWith('.td.cfg')
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -108,6 +128,65 @@ function resolveBinary(name: string): string {
 
 const FFMPEG_BIN = resolveBinary('ffmpeg');
 const FFPROBE_BIN = resolveBinary('ffprobe');
+const SIPS_BIN = '/usr/bin/sips';
+const HEIF_EXTS = new Set(['.heic', '.heif']);
+
+export function isHeifExt(extOrPath: string): boolean {
+  const lower = extOrPath.toLowerCase();
+  return HEIF_EXTS.has(lower.startsWith('.') ? lower : path.extname(lower));
+}
+
+/**
+ * Transcodes a macOS HEIC/HEIF photo to an in-memory JPEG buffer via native /usr/bin/sips,
+ * immediately deleting the temporary file so no plaintext remains on disk.
+ */
+export async function transcodeHeicToJpegBuffer(
+  fullPath: string,
+  options?: { maxDimension?: number; quality?: number }
+): Promise<Buffer | null> {
+  if (process.platform !== 'darwin' || !fs.existsSync(SIPS_BIN)) {
+    return null;
+  }
+  const tmpOut = path.join(os.tmpdir(), `mv-heic-${crypto.randomUUID()}.jpg`);
+  const args = ['-s', 'format', 'jpeg', '-s', 'formatOptions', String(options?.quality ?? 88)];
+  if (options?.maxDimension) {
+    args.push('-Z', String(options.maxDimension));
+  }
+  args.push(fullPath, '--out', tmpOut);
+  try {
+    await runExecFile(SIPS_BIN, args);
+    const buf = await fs.promises.readFile(tmpOut);
+    return buf.length > 0 ? buf : null;
+  } catch (err) {
+    safeLog.warn('MediaProcessor', 'sips HEIC transcode failed', {
+      reason: err instanceof Error ? err.message : 'unknown'
+    });
+    return null;
+  } finally {
+    await fs.promises.unlink(tmpOut).catch(() => {});
+  }
+}
+
+async function extractHeicMetadataViaSips(fullPath: string): Promise<MediaMetadataResult> {
+  let width: number | null = null;
+  let height: number | null = null;
+  if (process.platform === 'darwin' && fs.existsSync(SIPS_BIN)) {
+    try {
+      const info = await runExecFile(SIPS_BIN, ['-g', 'pixelWidth', '-g', 'pixelHeight', fullPath]);
+      const wMatch = info.match(/pixelWidth:\s*(\d+)/);
+      const hMatch = info.match(/pixelHeight:\s*(\d+)/);
+      if (wMatch) width = Number(wMatch[1]);
+      if (hMatch) height = Number(hMatch[1]);
+    } catch {
+      // Non-fatal
+    }
+  }
+  const thumbnailJpeg = await transcodeHeicToJpegBuffer(fullPath, {
+    maxDimension: 360,
+    quality: 78
+  });
+  return { width, height, durationSec: null, thumbnailJpeg };
+}
 
 export async function extractMediaMetadata(
   fullPath: string,
@@ -123,6 +202,12 @@ export async function extractMediaMetadata(
 }
 
 async function extractPhotoMetadata(fullPath: string): Promise<MediaMetadataResult> {
+  // Prebuilt sharp/libvips on macOS does not bundle an HEVC decoder for .heic/.heif;
+  // use native macOS sips directly for Apple HEIC/HEIF photos.
+  if (process.platform === 'darwin' && isHeifExt(fullPath)) {
+    return extractHeicMetadataViaSips(fullPath);
+  }
+
   try {
     // Read into Buffer first so the OS file handle is closed immediately before libvips decodes
     // (prevents mmap from keeping /Volumes/<vault> busy when Cryptomator locks).
@@ -141,6 +226,10 @@ async function extractPhotoMetadata(fullPath: string): Promise<MediaMetadataResu
       thumbnailJpeg
     };
   } catch (err) {
+    if (process.platform === 'darwin') {
+      const fallback = await extractHeicMetadataViaSips(fullPath);
+      if (fallback.thumbnailJpeg) return fallback;
+    }
     safeLog.warn('MediaProcessor', 'Photo metadata/thumbnail fallback', {
       reason: err instanceof Error ? err.name : 'unknown'
     });
