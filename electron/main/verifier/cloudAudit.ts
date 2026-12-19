@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import type {
   CloudAuditCheckItem,
@@ -10,11 +10,14 @@ import type {
   CloudDeleteAnalysisResult
 } from '../../../shared/types';
 import { isCriticalCipherMeta } from '../scanner/cipherMeta';
+import { runWithConcurrency } from '../scanner/concurrency';
 import { shouldIgnoreEntry } from '../scanner/mediaProcessor';
 import { sha256File } from '../security/crypto';
 import { safeLog } from '../security/logger';
+import { normalizePathForCompare, resolveContainedRealPathSync } from '../security/pathGuard';
 import type { VaultDatabase } from '../storage/database';
 import { inspectVaultStatus } from '../vault/vaultManager';
+import { normalizeDownloadedBaseName } from './cipherPlacer';
 
 interface SnapshotEntryLite {
   cipherRelPath: string;
@@ -24,14 +27,12 @@ interface SnapshotEntryLite {
   isCriticalMeta: boolean;
 }
 
-/**
- * Normalizes OS / Baidu Netdisk duplicate-download filename suffixes like
- * `name(1).c9s`, `name (2).c9s`, `dir(1).c9r`, `contents(3).c9r` back to their
- * canonical basename so multiple same-name files downloaded to one temp folder
- * can still be matched by exact fileSize + SHA-256.
- */
-function normalizeDownloadedBaseName(fileName: string): string {
-  return fileName.replace(/\s*\(\d+\)(?=\.[^.]+$)/, '');
+function shuffleFisherYates<T>(arr: T[]): T[] {
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
 }
 
 function isCloudAuditCandidateFile(fileName: string): boolean {
@@ -43,22 +44,80 @@ function isCloudAuditCandidateFile(fileName: string): boolean {
   );
 }
 
-function collectCloudCipherFiles(dir: string, out: string[]): void {
+async function collectCloudCipherFilesAsync(
+  dir: string,
+  pushUnique: (fp: string) => void
+): Promise<void> {
   let entries;
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
+    entries = await fsPromises.readdir(dir, { withFileTypes: true });
   } catch {
     return;
   }
   for (const e of entries) {
     if (shouldIgnoreEntry(e.name)) continue;
+    if (e.isSymbolicLink()) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      collectCloudCipherFiles(full, out);
+      await collectCloudCipherFilesAsync(full, pushUnique);
     } else if (e.isFile() && isCloudAuditCandidateFile(e.name)) {
-      out.push(full);
+      pushUnique(full);
     }
   }
+}
+
+async function expandSourcePathsAsync(
+  sourcePaths: string[],
+  options?: { allowAnySingleFile?: boolean }
+): Promise<string[]> {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushUnique = (fp: string) => {
+    const key = normalizePathForCompare(fp);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(fp);
+  };
+
+  for (const sp of sourcePaths) {
+    let stat;
+    try {
+      stat = await fsPromises.stat(sp);
+    } catch {
+      continue;
+    }
+    if (stat.isDirectory()) {
+      await collectCloudCipherFilesAsync(sp, pushUnique);
+    } else if (stat.isFile()) {
+      const base = path.basename(sp);
+      if (shouldIgnoreEntry(base)) continue;
+      if (options?.allowAnySingleFile || isCloudAuditCandidateFile(base)) {
+        pushUnique(sp);
+      }
+    }
+  }
+  return out;
+}
+
+function mergeByBaseNameCandidates(
+  byBaseName: Map<string, SnapshotEntryLite[]>,
+  fileName: string,
+  normalizedName: string
+): SnapshotEntryLite[] {
+  const keys = normalizedName !== fileName ? [fileName, normalizedName] : [fileName];
+  const merged: SnapshotEntryLite[] = [];
+  const seen = new Set<string>();
+  for (const k of keys) {
+    const list = byBaseName.get(k);
+    if (!list) continue;
+    for (const entry of list) {
+      if (!seen.has(entry.cipherRelPath)) {
+        seen.add(entry.cipherRelPath);
+        merged.push(entry);
+      }
+    }
+  }
+  return merged;
 }
 
 function filterValidSnapshotEntries(
@@ -119,7 +178,7 @@ function computeCoverageStats(
 
 /**
  * Generates a simple, ready-to-use rolling cloud audit plan tailored for official cloud drive clients.
- * Users simply copy the `.c9r` filename, paste it into the Baidu Netdisk search box, download, and verify.
+ * Uses lightweight DB queries (never triggers synchronous filesystem walks) and unbiased Fisher-Yates sampling.
  */
 export function generateCloudAuditPlan(
   db: VaultDatabase,
@@ -153,16 +212,8 @@ export function generateCloudAuditPlan(
   const isUnlocked = inspectVaultStatus(vault).lockState === 'unlocked';
   const plainNameMap = isUnlocked ? db.getCipherToPlainNameMap(vaultId) : new Map<string, string>();
 
-  // Identify newly added/modified files in the latest confirmed batch
-  const latestBatchDetail = db.getChangeBatchDetail(latest.batchId, false);
-  const newestBatchPathSet = new Set<string>();
-  if (latestBatchDetail) {
-    for (const d of latestBatchDetail.cipherDiffs) {
-      if (d.diffType === 'added' || d.diffType === 'modified') {
-        newestBatchPathSet.add(d.cipherRelPath);
-      }
-    }
-  }
+  // Lightweight query: read only added/modified paths from batch_cipher_diffs
+  const newestBatchPathSet = db.getBatchChangedCipherPaths(latest.batchId);
 
   const limit = Math.max(1, Math.min(20, sampleCount));
   const selectedPaths = new Set<string>();
@@ -177,9 +228,13 @@ export function generateCloudAuditPlan(
     selectedPaths.add(relPath);
     const audit = auditMap.get(relPath);
     const validAudit = audit && audit.lastVerifiedSha256 === entry.cipherSha256 ? audit : null;
+    const base = path.posix.basename(relPath);
+    // For long-filename contents.c9r, expose the uniquely searchable parent `.c9s` directory name as search keyword
+    const displayFileName =
+      base === 'contents.c9r' ? path.posix.basename(path.posix.dirname(relPath)) : base;
     targets.push({
       cipherRelPath: relPath,
-      fileName: path.posix.basename(relPath),
+      fileName: displayFileName,
       fileSize: entry.fileSize,
       isCriticalMeta: entry.isCriticalMeta || isCriticalCipherMeta(relPath),
       lastVerifiedAt: validAudit ? validAudit.lastVerifiedAt : null,
@@ -189,14 +244,14 @@ export function generateCloudAuditPlan(
     });
   };
 
-  // Helper to check if filename is uniquely searchable in Baidu Netdisk (avoid picking generic `dir.c9r` for random search unless root config)
-  const isSearchFriendlyMedia = (relPath: string, entry: SnapshotEntryLite): boolean => {
+  // Both short-name `*.c9r` and long-filename `<hash>.c9s/contents.c9r` are searchable via unique names
+  const isAuditableMedia = (relPath: string, entry: SnapshotEntryLite): boolean => {
     if (entry.isCriticalMeta || isCriticalCipherMeta(relPath)) return false;
     const base = path.posix.basename(relPath);
-    return base.endsWith('.c9r') && base !== 'contents.c9r';
+    return base.endsWith('.c9r');
   };
 
-  // 1. Prioritize ALL unverified critical metadata (root keys first, then unverified dirid/dir/name.c9s)
+  // 1. Prioritize unverified critical metadata (root keys first, then unverified dirid/dir/name.c9s)
   for (const rootMeta of ['masterkey.cryptomator', 'vault.cryptomator']) {
     if (targets.length >= limit) break;
     const entry = entries.get(rootMeta);
@@ -225,13 +280,13 @@ export function generateCloudAuditPlan(
   const newestCandidates: Array<[string, SnapshotEntryLite]> = [];
   for (const relPath of newestBatchPathSet) {
     const entry = entries.get(relPath);
-    if (!entry || !isSearchFriendlyMedia(relPath, entry)) continue;
+    if (!entry || !isAuditableMedia(relPath, entry)) continue;
     const audit = auditMap.get(relPath);
     if (!audit || audit.lastVerifiedSha256 !== entry.cipherSha256) {
       newestCandidates.push([relPath, entry]);
     }
   }
-  newestCandidates.sort(() => Math.random() - 0.5);
+  shuffleFisherYates(newestCandidates);
   for (const [relPath, entry] of newestCandidates.slice(0, Math.min(2, limit - targets.length))) {
     pushTarget(relPath, entry, 'newest_batch');
   }
@@ -242,7 +297,7 @@ export function generateCloudAuditPlan(
 
   for (const [relPath, entry] of entries.entries()) {
     if (selectedPaths.has(relPath)) continue;
-    if (!isSearchFriendlyMedia(relPath, entry)) continue;
+    if (!isAuditableMedia(relPath, entry)) continue;
     const audit = auditMap.get(relPath);
     if (!audit || audit.lastVerifiedSha256 !== entry.cipherSha256) {
       neverVerified.push([relPath, entry]);
@@ -251,7 +306,7 @@ export function generateCloudAuditPlan(
     }
   }
 
-  neverVerified.sort(() => Math.random() - 0.5);
+  shuffleFisherYates(neverVerified);
   for (const [relPath, entry] of neverVerified) {
     if (targets.length >= limit) break;
     pushTarget(relPath, entry, 'never_verified');
@@ -265,7 +320,6 @@ export function generateCloudAuditPlan(
     }
   }
 
-  // Fallback: if vault only has `contents.c9r` or metadata files, include remaining unverified entries
   if (targets.length < limit) {
     for (const [relPath, entry] of entries.entries()) {
       if (targets.length >= limit) break;
@@ -281,7 +335,7 @@ export function generateCloudAuditPlan(
     }
   }
 
-  // Build complete list of all critical metadata files (root keys + dir.c9r / dirid.c9r / name.c9s)
+  // Build complete list of all critical metadata files
   const criticalMetaTargets: CloudAuditTargetItem[] = [];
   for (const [relPath, entry] of entries.entries()) {
     const isMeta = entry.isCriticalMeta || isCriticalCipherMeta(relPath);
@@ -300,7 +354,6 @@ export function generateCloudAuditPlan(
     });
   }
   criticalMetaTargets.sort((a, b) => {
-    // Root vault configs first, then unverified before verified, then path order
     const aRoot = a.cipherRelPath.includes('/') ? 1 : 0;
     const bRoot = b.cipherRelPath.includes('/') ? 1 : 0;
     if (aRoot !== bRoot) return aRoot - bRoot;
@@ -322,8 +375,7 @@ export function generateCloudAuditPlan(
 
 /**
  * Verifies files/folders downloaded from cloud storage against the latest confirmed snapshot,
- * without requiring the user to recreate the original directory hierarchy.
- * When `skeletonOnly` is true, also computes missing critical metadata files against the full vault skeleton.
+ * supporting responsive cancellation via AbortSignal and deduplicating repeated local downloads.
  */
 export async function verifyDownloadedCloudSamples(
   db: VaultDatabase,
@@ -352,7 +404,6 @@ export async function verifyDownloadedCloudSamples(
   const isUnlocked = inspectVaultStatus(vault).lockState === 'unlocked';
   const plainNameMap = isUnlocked ? db.getCipherToPlainNameMap(vaultId) : new Map<string, string>();
 
-  // Build basename -> snapshot entries index
   const byBaseName = new Map<string, SnapshotEntryLite[]>();
   const expectedSkeletonPaths = new Set<string>();
 
@@ -367,20 +418,10 @@ export async function verifyDownloadedCloudSamples(
     byBaseName.set(base, list);
   }
 
-  // Expand user-selected files or directories
+  const rawPaths = await expandSourcePathsAsync(sourcePaths, { allowAnySingleFile: true });
   const candidateFiles: Array<{ srcPath: string; fileName: string; size: number }> = [];
-  const rawPaths: string[] = [];
-  for (const sp of sourcePaths) {
-    if (!fs.existsSync(sp)) continue;
-    const stat = fs.statSync(sp);
-    if (stat.isFile()) {
-      rawPaths.push(sp);
-    } else if (stat.isDirectory()) {
-      collectCloudCipherFiles(sp, rawPaths);
-    }
-  }
-
   let totalBytes = 0;
+
   for (const srcPath of rawPaths) {
     const fileName = path.basename(srcPath);
     const normalizedName = normalizeDownloadedBaseName(fileName);
@@ -393,7 +434,7 @@ export async function verifyDownloadedCloudSamples(
       continue;
     }
     try {
-      const st = fs.statSync(srcPath);
+      const st = await fsPromises.stat(srcPath);
       candidateFiles.push({ srcPath, fileName, size: st.size });
       totalBytes += st.size;
     } catch {
@@ -402,7 +443,7 @@ export async function verifyDownloadedCloudSamples(
   }
 
   const items: CloudAuditCheckItem[] = [];
-  const verifiedRecords: Array<{ cipherRelPath: string; sha256: string }> = [];
+  const verifiedRecordsMap = new Map<string, string>();
   const verifiedRelPaths = new Set<string>();
 
   let verifiedCount = 0;
@@ -422,7 +463,7 @@ export async function verifyDownloadedCloudSamples(
       vaultId,
       processedFiles,
       totalFiles: candidateFiles.length,
-      processedBytes: totalCheckedBytes,
+      processedBytes: Math.min(totalCheckedBytes, totalBytes),
       totalBytes
     });
   };
@@ -430,23 +471,20 @@ export async function verifyDownloadedCloudSamples(
   emitProgress(true);
 
   const concurrency = Math.max(1, Math.min(8, options?.concurrency ?? 4));
-  let cursor = 0;
 
-  const worker = async () => {
-    while (true) {
+  await runWithConcurrency(
+    candidateFiles,
+    concurrency,
+    async ({ srcPath, fileName, size }) => {
       if (options?.signal?.aborted) {
         cancelled = true;
-        break;
+        return;
       }
-      const idx = cursor;
-      cursor += 1;
-      if (idx >= candidateFiles.length) break;
 
-      const { srcPath, fileName, size } = candidateFiles[idx];
       const normalizedName = normalizeDownloadedBaseName(fileName);
-      const candidates = byBaseName.get(fileName) ?? byBaseName.get(normalizedName);
+      const candidates = mergeByBaseNameCandidates(byBaseName, fileName, normalizedName);
 
-      if (!candidates || candidates.length === 0) {
+      if (candidates.length === 0) {
         totalCheckedBytes += size;
         unmatchedCount += 1;
         items.push({
@@ -461,14 +499,23 @@ export async function verifyDownloadedCloudSamples(
         });
         processedFiles += 1;
         emitProgress(false);
-        continue;
+        return;
       }
 
       let srcSha: string;
+      let streamedBytes = 0;
       try {
-        srcSha = await sha256File(srcPath);
-      } catch {
-        totalCheckedBytes += size;
+        srcSha = await sha256File(srcPath, options?.signal, (chunkLen) => {
+          streamedBytes += chunkLen;
+          totalCheckedBytes += chunkLen;
+          emitProgress(false);
+        });
+      } catch (err) {
+        if (options?.signal?.aborted || (err instanceof Error && err.message === 'ABORTED')) {
+          cancelled = true;
+          return;
+        }
+        if (streamedBytes < size) totalCheckedBytes += size - streamedBytes;
         corruptedCount += 1;
         items.push({
           sourceFileName: fileName,
@@ -483,15 +530,17 @@ export async function verifyDownloadedCloudSamples(
         });
         processedFiles += 1;
         emitProgress(false);
-        continue;
+        return;
       }
 
       if (options?.signal?.aborted) {
         cancelled = true;
-        break;
+        return;
       }
 
-      totalCheckedBytes += size;
+      if (streamedBytes < size) {
+        totalCheckedBytes += size - streamedBytes;
+      }
       const normalizedSrcPath = srcPath.split(path.sep).join('/');
 
       const exactMatches = candidates.filter(
@@ -500,20 +549,27 @@ export async function verifyDownloadedCloudSamples(
 
       let chosen: SnapshotEntryLite | undefined;
       if (exactMatches.length > 0) {
-        chosen =
-          exactMatches.find(
-            (c) =>
-              !verifiedRelPaths.has(c.cipherRelPath) &&
-              normalizedSrcPath.endsWith(`/${c.cipherRelPath}`)
-          ) ??
-          exactMatches.find((c) => !verifiedRelPaths.has(c.cipherRelPath)) ??
-          exactMatches[0];
+        // Prefer exact relative-path suffix match first (never reassign a path-matched duplicate to another sibling)
+        const pathMatched = exactMatches.find((c) => normalizedSrcPath.endsWith(`/${c.cipherRelPath}`));
+        if (pathMatched) {
+          chosen = pathMatched;
+        } else {
+          // If the download has a local duplicate suffix `(1)` and an exact match is already verified, reuse it rather than falsely verifying a sibling path
+          const isDuplicateLocalCopy = normalizedName !== fileName;
+          const alreadyVerified = exactMatches.find((c) => verifiedRelPaths.has(c.cipherRelPath));
+          chosen =
+            (isDuplicateLocalCopy && alreadyVerified) ||
+            exactMatches.find((c) => !verifiedRelPaths.has(c.cipherRelPath)) ||
+            exactMatches[0];
+        }
       }
 
       if (chosen) {
-        verifiedCount += 1;
-        verifiedRelPaths.add(chosen.cipherRelPath);
-        verifiedRecords.push({ cipherRelPath: chosen.cipherRelPath, sha256: srcSha });
+        if (!verifiedRelPaths.has(chosen.cipherRelPath)) {
+          verifiedCount += 1;
+          verifiedRelPaths.add(chosen.cipherRelPath);
+          verifiedRecordsMap.set(chosen.cipherRelPath, srcSha);
+        }
         items.push({
           sourceFileName: fileName,
           matchedCipherRelPath: chosen.cipherRelPath,
@@ -547,22 +603,30 @@ export async function verifyDownloadedCloudSamples(
 
       processedFiles += 1;
       emitProgress(false);
-    }
-  };
-
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, Math.max(1, candidateFiles.length)) }, () => worker())
+    },
+    options?.signal
   );
+
+  if (options?.signal?.aborted) {
+    cancelled = true;
+  }
 
   emitProgress(true);
 
-  db.upsertCloudAuditRecords(vaultId, verifiedRecords);
+  const verifiedRecords = Array.from(verifiedRecordsMap.entries()).map(([cipherRelPath, sha256]) => ({
+    cipherRelPath,
+    sha256
+  }));
+  if (verifiedRecords.length > 0) {
+    db.upsertCloudAuditRecords(vaultId, verifiedRecords);
+  }
 
   const updatedAuditMap = db.getCloudAuditMap(vaultId);
   const updatedStats = computeCoverageStats(entries, updatedAuditMap);
 
+  // Do NOT report unvisited skeleton paths as missing if the audit was cancelled mid-way
   const skeletonMissingPaths: string[] = [];
-  if (skeletonOnly) {
+  if (skeletonOnly && !cancelled) {
     for (const metaPath of expectedSkeletonPaths) {
       if (!verifiedRelPaths.has(metaPath)) {
         skeletonMissingPaths.push(metaPath);
@@ -571,7 +635,6 @@ export async function verifyDownloadedCloudSamples(
     skeletonMissingPaths.sort();
   }
 
-  // Sort items: corrupted first -> unmatched -> verified
   const rank: Record<CloudAuditCheckItem['status'], number> = {
     corrupted: 0,
     unmatched: 1,
@@ -589,6 +652,7 @@ export async function verifyDownloadedCloudSamples(
     verifiedCount,
     corruptedCount,
     unmatchedCount,
+    cancelled,
     updatedCoveragePercent: updatedStats.coveragePercent
   });
 
@@ -611,15 +675,15 @@ export async function verifyDownloadedCloudSamples(
 
 /**
  * Analyzes arbitrary files/folders downloaded from Baidu Netdisk and classifies each file
- * into `keep` (strictly forbidden to delete), `safe_to_delete` (exact SHA-256 match to a
- * superseded/deleted historical cipher absent from current baseline, pending batch,
- * cloud-archived table, and local vault), or `unknown` (requires manual check).
+ * into `keep`, `safe_to_delete`, or `unknown`.
+ * Always computes exact SHA-256 BEFORE emitting any `safe_to_delete` verdict so newer or unique
+ * cloud copies (even with sync-conflict timestamps or local `(1)` suffixes) are never blindly flagged for deletion.
  */
 export async function analyzeDownloadedCloudFilesForDeletion(
   db: VaultDatabase,
   vaultId: string,
   sourcePaths: string[],
-  options?: { concurrency?: number }
+  options?: { concurrency?: number; signal?: AbortSignal }
 ): Promise<CloudDeleteAnalysisResult> {
   const startedAt = Date.now();
   const vault = db.getVault(vaultId);
@@ -644,7 +708,6 @@ export async function analyzeDownloadedCloudFilesForDeletion(
   const isUnlocked = inspectVaultStatus(vault).lockState === 'unlocked';
   const plainNameMap = isUnlocked ? db.getCipherToPlainNameMap(vaultId) : new Map<string, string>();
 
-  // Index latest baseline by SHA-256 and basename
   const latestBySha = new Map<string, SnapshotEntryLite[]>();
   const latestByBaseName = new Map<string, SnapshotEntryLite[]>();
   for (const [relPath, entry] of latestEntries.entries()) {
@@ -660,7 +723,6 @@ export async function analyzeDownloadedCloudFilesForDeletion(
     latestByBaseName.set(base, nameList);
   }
 
-  // Index pending batch by SHA-256
   const pendingBySha = new Map<string, SnapshotEntryLite[]>();
   for (const [relPath, entry] of pendingEntries.entries()) {
     const isMeta = entry.isCriticalMeta || isCriticalCipherMeta(relPath);
@@ -669,7 +731,6 @@ export async function analyzeDownloadedCloudFilesForDeletion(
     pendingBySha.set(entry.cipherSha256, shaList);
   }
 
-  // Index offloaded ciphers by SHA-256 as extra safety net
   const offloadedBySha = new Map<string, { cipherRelPath: string; fileSize: number }>();
   for (const [relPath, info] of offloadedMap.entries()) {
     if (info.cipherSha256) {
@@ -680,25 +741,11 @@ export async function analyzeDownloadedCloudFilesForDeletion(
     }
   }
 
-  // Collect candidate files from selected files/directories
-  const rawPaths: string[] = [];
-  for (const p of sourcePaths) {
-    if (!fs.existsSync(p)) continue;
-    const stat = fs.statSync(p);
-    if (stat.isDirectory()) {
-      collectCloudCipherFiles(p, rawPaths);
-    } else if (stat.isFile()) {
-      const base = path.basename(p);
-      if (!shouldIgnoreEntry(base)) {
-        rawPaths.push(p);
-      }
-    }
-  }
-
+  const rawPaths = await expandSourcePathsAsync(sourcePaths, { allowAnySingleFile: true });
   const candidates: Array<{ srcPath: string; fileName: string; size: number }> = [];
   for (const srcPath of rawPaths) {
     try {
-      const st = fs.statSync(srcPath);
+      const st = await fsPromises.stat(srcPath);
       candidates.push({ srcPath, fileName: path.basename(srcPath), size: st.size });
     } catch {
       // Skip unreadable
@@ -721,51 +768,20 @@ export async function analyzeDownloadedCloudFilesForDeletion(
 
   const results: CloudDeleteAnalysisItem[] = new Array(candidates.length);
   const concurrency = Math.max(1, Math.min(8, options?.concurrency ?? 4));
-  let cursor = 0;
+  const cipherRoot = path.resolve(vault.cipherRootPath);
 
-  const worker = async () => {
-    while (true) {
-      const idx = cursor;
-      cursor += 1;
-      if (idx >= candidates.length) break;
-
-      const { srcPath, fileName, size } = candidates[idx];
+  await runWithConcurrency(
+    candidates,
+    concurrency,
+    async ({ srcPath, fileName, size }, idx) => {
       const normalizedName = normalizeDownloadedBaseName(fileName);
       const conflictStrippedName = normalizedName.replace(/_\d{8}_\d{6}(?=\.[^.]+$)/, '');
       const hasConflictTimestamp = conflictStrippedName !== normalizedName;
 
-      // 0. Baidu Netdisk sync conflict timestamp copies (e.g. `xxx_20261215_143317.c9r`)
-      // Cryptomator can never read files with appended `_YYYYMMDD_HHMMSS`; never mark them `keep`.
-      if (hasConflictTimestamp) {
-        const canonicalLatest = latestByBaseName.get(conflictStrippedName);
-        if (canonicalLatest && canonicalLatest.length > 0) {
-          results[idx] = {
-            sourceFileName: fileName,
-            actualSize: size,
-            verdict: 'safe_to_delete',
-            matchedCipherRelPath: canonicalLatest[0].cipherRelPath,
-            matchedPlainName: plainNameMap.get(canonicalLatest[0].cipherRelPath) ?? null,
-            deletedInBatchNumber: null,
-            reason: `百度网盘同步冲突副本（带时间戳后缀），正版密文 ${canonicalLatest[0].cipherRelPath} 已在最新基准中，Cryptomator 无法识别此副本，可安全从网盘删除`
-          };
-        } else {
-          results[idx] = {
-            sourceFileName: fileName,
-            actualSize: size,
-            verdict: 'unknown',
-            matchedCipherRelPath: null,
-            matchedPlainName: null,
-            deletedInBatchNumber: null,
-            reason:
-              '检测到百度网盘同步冲突时间戳后缀（_YYYYMMDD_HHMMSS），未在最新基准中找到对应正版文件，请核实后再决定是否删除'
-          };
-        }
-        continue;
-      }
-
+      // Always compute SHA-256 first before issuing ANY deletion verdict
       let actualSha: string | null = null;
       try {
-        actualSha = await sha256File(srcPath);
+        actualSha = await sha256File(srcPath, options?.signal);
       } catch {
         results[idx] = {
           sourceFileName: fileName,
@@ -776,11 +792,87 @@ export async function analyzeDownloadedCloudFilesForDeletion(
           deletedInBatchNumber: null,
           reason: '本地文件读取失败，无法计算 SHA-256，请核实后再处理'
         };
-        continue;
+        return;
+      }
+
+      // Check latest confirmed baseline, pending batch, and offloaded ciphers by exact SHA-256
+      const latestHit = pickBestMatch(
+        latestBySha.get(actualSha),
+        size,
+        hasConflictTimestamp ? conflictStrippedName : normalizedName
+      );
+      const pendingHit = pickBestMatch(
+        pendingBySha.get(actualSha),
+        size,
+        hasConflictTimestamp ? conflictStrippedName : normalizedName
+      );
+      const offloadedHit = offloadedBySha.get(actualSha);
+
+      // 0. Baidu Netdisk sync conflict timestamp copies (`xxx_YYYYMMDD_HHMMSS.c9r`)
+      if (hasConflictTimestamp) {
+        if (latestHit || pendingHit || (offloadedHit && offloadedHit.fileSize === size)) {
+          const hitRel =
+            latestHit?.cipherRelPath ??
+            pendingHit?.cipherRelPath ??
+            offloadedHit?.cipherRelPath ??
+            null;
+          results[idx] = {
+            sourceFileName: fileName,
+            actualSize: size,
+            verdict: 'unknown',
+            matchedCipherRelPath: hitRel,
+            matchedPlainName: hitRel ? plainNameMap.get(hitRel) ?? null : null,
+            deletedInBatchNumber: null,
+            reason:
+              '该冲突时间戳副本的 SHA-256 与最新基准/归档文件完全一致！请先确认网盘中的无后缀正版文件同样完整（而非旧版本），再决定是否删除此冲突副本'
+          };
+          return;
+        }
+
+        const histForConflict = historicalBySha.get(actualSha);
+        const canonicalLatest = latestByBaseName.get(conflictStrippedName);
+        if (
+          histForConflict &&
+          histForConflict.fileSize === size &&
+          !histForConflict.isCriticalMeta &&
+          canonicalLatest &&
+          canonicalLatest.length > 0
+        ) {
+          const matchedRel =
+            canonicalLatest.length === 1
+              ? canonicalLatest[0].cipherRelPath
+              : histForConflict.cipherRelPath;
+          results[idx] = {
+            sourceFileName: fileName,
+            actualSize: size,
+            verdict: 'safe_to_delete',
+            matchedCipherRelPath: matchedRel,
+            matchedPlainName: plainNameMap.get(matchedRel) ?? null,
+            deletedInBatchNumber: histForConflict.deletedInBatchNumber,
+            reason: `经 SHA-256 核验为已过期旧版本的网盘同步冲突副本（最新基准已包含正版 ${matchedRel}），可安全从网盘删除`
+          };
+        } else {
+          results[idx] = {
+            sourceFileName: fileName,
+            actualSize: size,
+            verdict: 'unknown',
+            matchedCipherRelPath:
+              canonicalLatest && canonicalLatest.length === 1
+                ? canonicalLatest[0].cipherRelPath
+                : null,
+            matchedPlainName:
+              canonicalLatest && canonicalLatest.length === 1
+                ? plainNameMap.get(canonicalLatest[0].cipherRelPath) ?? null
+                : null,
+            deletedInBatchNumber: null,
+            reason:
+              '检测到百度网盘同步冲突时间戳后缀（_YYYYMMDD_HHMMSS），但其哈希未匹配到已知过期旧版本，请人工核实正版文件完整性后再决定是否删除'
+          };
+        }
+        return;
       }
 
       // 1. Check latest confirmed baseline
-      const latestHit = pickBestMatch(latestBySha.get(actualSha), size, normalizedName);
       if (latestHit) {
         const isMeta = latestHit.isCriticalMeta || isCriticalCipherMeta(latestHit.cipherRelPath);
         const isOffloaded = offloadedMap.has(latestHit.cipherRelPath);
@@ -802,11 +894,10 @@ export async function analyzeDownloadedCloudFilesForDeletion(
               ? '已云端归档文件（本地空间已释放，仅云端保留原件），严禁从网盘删除'
               : '当前最新基准中的活跃文件，严禁从网盘删除'
         };
-        continue;
+        return;
       }
 
       // 2. Check active pending upload batch
-      const pendingHit = pickBestMatch(pendingBySha.get(actualSha), size, normalizedName);
       if (pendingHit) {
         results[idx] = {
           sourceFileName: fileName,
@@ -818,11 +909,10 @@ export async function analyzeDownloadedCloudFilesForDeletion(
           deletedInBatchNumber: null,
           reason: `属于待确认上传批次 #${pendingBatch?.batchNumber ?? ''} 的新增/修改文件，请保留`
         };
-        continue;
+        return;
       }
 
       // 3. Extra safety net: offloaded_ciphers table
-      const offloadedHit = offloadedBySha.get(actualSha);
       if (offloadedHit && offloadedHit.fileSize === size) {
         results[idx] = {
           sourceFileName: fileName,
@@ -834,42 +924,46 @@ export async function analyzeDownloadedCloudFilesForDeletion(
           deletedInBatchNumber: null,
           reason: '已云端归档文件（本地空间已释放），严禁从网盘删除'
         };
-        continue;
+        return;
       }
 
       // 4. Check historical snapshots / deleted diffs
       const histHit = historicalBySha.get(actualSha);
       if (histHit && histHit.fileSize === size) {
-        // Double-check local vault disk by exact SHA-256 (not size alone, since a modified
-        // file at the same path can keep the exact same byte size)
-        const localCipherFull = path.join(vault.cipherRootPath, histHit.cipherRelPath);
-        let stillExistsLocally = false;
-        try {
-          if (fs.existsSync(localCipherFull)) {
-            const localSt = fs.statSync(localCipherFull);
+        // Check local vault disk across ALL historical relative paths that ever held this SHA-256
+        let localMatchPath: string | null = null;
+        for (const relPath of histHit.allRelPaths) {
+          const localCipherFull = resolveContainedRealPathSync(cipherRoot, relPath, {
+            requireExists: true,
+            rejectSymlink: true
+          });
+          if (!localCipherFull) continue;
+          try {
+            const localSt = await fsPromises.stat(localCipherFull);
             if (localSt.isFile() && localSt.size === size) {
-              const localSha = await sha256File(localCipherFull);
+              const localSha = await sha256File(localCipherFull, options?.signal);
               if (localSha === actualSha) {
-                stillExistsLocally = true;
+                localMatchPath = relPath;
+                break;
               }
             }
+          } catch {
+            // ignore fs errors
           }
-        } catch {
-          // ignore fs errors
         }
 
-        if (stillExistsLocally) {
+        if (localMatchPath) {
           results[idx] = {
             sourceFileName: fileName,
             actualSize: size,
             verdict: 'keep',
             keepReason: 'active_local',
-            matchedCipherRelPath: histHit.cipherRelPath,
-            matchedPlainName: plainNameMap.get(histHit.cipherRelPath) ?? null,
+            matchedCipherRelPath: localMatchPath,
+            matchedPlainName: plainNameMap.get(localMatchPath) ?? null,
             deletedInBatchNumber: null,
             reason: '该密文与本地保险库现存文件 SHA-256 完全一致，请勿从网盘删除'
           };
-          continue;
+          return;
         }
 
         if (histHit.isCriticalMeta || isCriticalCipherMeta(histHit.cipherRelPath)) {
@@ -882,35 +976,25 @@ export async function analyzeDownloadedCloudFilesForDeletion(
             deletedInBatchNumber: histHit.deletedInBatchNumber,
             reason: '属于历史关键元数据旧版本，建议确认最新基准完好后再决定是否清理'
           };
-          continue;
+          return;
         }
 
-        // If the same relative path still exists in the latest baseline (with a newer SHA-256),
-        // this downloaded copy is an outdated version — do NOT tell the user to delete the canonical file!
-        if (latestEntries.has(histHit.cipherRelPath)) {
-          const isDuplicateSuffixCopy = normalizedName !== fileName;
-          if (isDuplicateSuffixCopy) {
-            results[idx] = {
-              sourceFileName: fileName,
-              actualSize: size,
-              verdict: 'safe_to_delete',
-              matchedCipherRelPath: histHit.cipherRelPath,
-              matchedPlainName: plainNameMap.get(histHit.cipherRelPath) ?? null,
-              deletedInBatchNumber: histHit.deletedInBatchNumber,
-              reason: `该文件为历史旧版本的重名副本（最新正版 ${histHit.cipherRelPath} 已在基准中），可安全从网盘删除`
-            };
-          } else {
-            results[idx] = {
-              sourceFileName: fileName,
-              actualSize: size,
-              verdict: 'unknown',
-              matchedCipherRelPath: histHit.cipherRelPath,
-              matchedPlainName: plainNameMap.get(histHit.cipherRelPath) ?? null,
-              deletedInBatchNumber: histHit.deletedInBatchNumber,
-              reason: `网盘该文件为历史旧版本（SHA-256 与最新基准 ${histHit.cipherRelPath} 不一致），请勿直接删除，建议从本地重传并覆盖原文件`
-            };
-          }
-          continue;
+        // If any path still exists in the latest baseline or active pending batch (with a newer SHA-256),
+        // never blindly assume a local `(1)` download suffix means it's a cloud duplicate — require manual overwrite!
+        const activeConflictPath = histHit.allRelPaths.find(
+          (p) => latestEntries.has(p) || pendingEntries.has(p)
+        );
+        if (activeConflictPath) {
+          results[idx] = {
+            sourceFileName: fileName,
+            actualSize: size,
+            verdict: 'unknown',
+            matchedCipherRelPath: activeConflictPath,
+            matchedPlainName: plainNameMap.get(activeConflictPath) ?? null,
+            deletedInBatchNumber: histHit.deletedInBatchNumber,
+            reason: `该文件为历史旧版本（SHA-256 与当前基准/待传批次中的 ${activeConflictPath} 不一致）。请确认网盘是否存在新版文件，切勿误删唯一正版，建议从本地重传覆盖`
+          };
+          return;
         }
 
         results[idx] = {
@@ -921,26 +1005,28 @@ export async function analyzeDownloadedCloudFilesForDeletion(
           matchedPlainName: null,
           deletedInBatchNumber: histHit.deletedInBatchNumber,
           reason: histHit.deletedInBatchNumber
-            ? `已在批次 #${histHit.deletedInBatchNumber} 中删除/替换，且不在当前基准、云端归档与本地目录中，可安全从网盘删除`
-            : '为历史批次中已过期/已删除的旧密文，不在当前基准、云端归档与本地目录中，可安全从网盘删除'
+            ? `已在批次 #${histHit.deletedInBatchNumber} 中删除/替换，且不在当前基准、待上传批次、云端归档与本地目录中，可安全从网盘删除`
+            : '为历史批次中已过期/已删除的旧密文，不在当前基准、待上传批次、云端归档与本地目录中，可安全从网盘删除'
         };
-        continue;
+        return;
       }
 
       // 5. Same basename in latest baseline, but SHA-256 / size mismatch
-      const sameNameLatest =
-        latestByBaseName.get(fileName) ?? latestByBaseName.get(normalizedName);
-      if (sameNameLatest && sameNameLatest.length > 0) {
+      const sameNameLatest = mergeByBaseNameCandidates(latestByBaseName, fileName, normalizedName);
+      if (sameNameLatest.length > 0) {
+        const displayRel = sameNameLatest.length === 1 ? sameNameLatest[0].cipherRelPath : null;
         results[idx] = {
           sourceFileName: fileName,
           actualSize: size,
           verdict: 'unknown',
-          matchedCipherRelPath: sameNameLatest[0].cipherRelPath,
-          matchedPlainName: plainNameMap.get(sameNameLatest[0].cipherRelPath) ?? null,
+          matchedCipherRelPath: displayRel,
+          matchedPlainName: displayRel ? plainNameMap.get(displayRel) ?? null : null,
           deletedInBatchNumber: null,
-          reason: `文件名与当前最新基准中的 ${sameNameLatest[0].cipherRelPath} 同名，但大小或 SHA-256 不一致（可能是网盘旧版本或传输损坏，请勿盲目删除）`
+          reason: displayRel
+            ? `文件名与当前最新基准中的 ${displayRel} 同名，但大小或 SHA-256 不一致（可能是网盘旧版本或传输损坏，请勿盲目删除）`
+            : '文件名与当前最新基准中的多个文件同名，但大小或 SHA-256 均不一致，请人工核实后再处理'
         };
-        continue;
+        return;
       }
 
       // 6. Completely unknown
@@ -954,18 +1040,16 @@ export async function analyzeDownloadedCloudFilesForDeletion(
         reason:
           '未在本保险库的任何历史快照或归档记录中查到该文件（可能属于其他保险库、尚未纳入批次的新文件，或非本库密文），请核实后再处理'
       };
-    }
-  };
-
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, Math.max(1, candidates.length)) }, () => worker())
+    },
+    options?.signal
   );
 
+  const finalizedResults = results.filter(Boolean);
   let keepCount = 0;
   let safeToDeleteCount = 0;
   let safeToDeleteBytes = 0;
   let unknownCount = 0;
-  for (const item of results) {
+  for (const item of finalizedResults) {
     if (item.verdict === 'keep') keepCount += 1;
     else if (item.verdict === 'safe_to_delete') {
       safeToDeleteCount += 1;
@@ -980,14 +1064,14 @@ export async function analyzeDownloadedCloudFilesForDeletion(
     unknown: 1,
     keep: 2
   };
-  results.sort((a, b) => {
+  finalizedResults.sort((a, b) => {
     if (rank[a.verdict] !== rank[b.verdict]) return rank[a.verdict] - rank[b.verdict];
     return b.actualSize - a.actualSize;
   });
 
   safeLog.info('CloudAudit', 'Completed cloud deletion analysis', {
     vaultId,
-    totalScanned: results.length,
+    totalScanned: finalizedResults.length,
     keepCount,
     safeToDeleteCount,
     unknownCount
@@ -995,13 +1079,13 @@ export async function analyzeDownloadedCloudFilesForDeletion(
 
   return {
     baselineBatchNumber: latest?.batchNumber ?? null,
-    totalScanned: results.length,
+    totalScanned: finalizedResults.length,
     keepCount,
     safeToDeleteCount,
     safeToDeleteBytes,
     unknownCount,
     durationMs: Math.max(1, Date.now() - startedAt),
-    items: results,
+    items: finalizedResults,
     checkedAt: new Date().toISOString()
   };
 }

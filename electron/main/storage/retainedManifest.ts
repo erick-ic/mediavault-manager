@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { RetainedManifestEntry, RetainedManifestSummary } from '../../../shared/types';
 import { safeLog } from '../security/logger';
+import { writeFileAtomicSync } from '../security/pathGuard';
 import type { VaultDatabase } from './database';
 
 export interface RetainedManifestDocument {
@@ -105,9 +106,7 @@ export function syncRetainedManifestFile(
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 
-  const tmpPath = `${filePath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(doc, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
+  writeFileAtomicSync(filePath, JSON.stringify(doc, null, 2), { mode: 0o600 });
 
   safeLog.info('RetainedManifest', 'Synced authoritative retained assets manifest', {
     vaultId,
@@ -135,8 +134,8 @@ export function exportRetainedManifestToPath(
   destPath: string
 ): RetainedManifestSummary {
   const summary = syncRetainedManifestFile(db, appDataDir, vaultId);
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  fs.copyFileSync(summary.manifestFilePath, destPath);
+  const content = fs.readFileSync(summary.manifestFilePath);
+  writeFileAtomicSync(destPath, content, { mode: 0o600 });
   return summary;
 }
 

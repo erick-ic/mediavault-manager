@@ -3,6 +3,7 @@ import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import type { VaultTopologyIssue, VaultTopologyReport } from '../../../shared/types';
 import {
+  CONFLICT_COPY_NAME_RE,
   CRYPTOMATOR_FORMAT8_MIN_FILE_BYTES,
   SMALL_STRUCTURAL_META_NAMES,
   isCriticalCipherMeta
@@ -15,15 +16,19 @@ interface ScannedEntry {
   fileSize: number;
 }
 
-const CONFLICT_NAME_REGEX =
-  /(?:\s*\(\d+\)|\bconflict(?:ed)?\b|冲突|副本)/i;
+interface DirChildren {
+  files: Set<string>;
+  dirs: Set<string>;
+}
 
 const CRITICAL_CONFLICT_PREFIX_REGEX =
   /^(?:vault|masterkey|dir|dirid|name|symlink)\b/i;
 
 function isConflictCopyName(baseName: string): boolean {
-  if (!/\.(?:c9r|c9s|cryptomator)$/i.test(baseName)) return false;
-  if (CONFLICT_NAME_REGEX.test(baseName)) return true;
+  if (!/\.(?:c9r|c9s|cryptomator|bkup)$/i.test(baseName) && !/\.c9[rs]\s*\(\d+\)$/i.test(baseName)) {
+    return false;
+  }
+  if (CONFLICT_COPY_NAME_RE.test(baseName)) return true;
   // Valid Cryptomator cipher filenames never contain whitespace
   if (/\s/.test(baseName)) return true;
   return false;
@@ -31,7 +36,8 @@ function isConflictCopyName(baseName: string): boolean {
 
 /**
  * Performs a fast, read-only Cryptomator Vault Format 8 structural health check.
- * Detects cloud-sync conflict copies, truncated/0-byte cipher files, broken long-name `.c9s` pairs,
+ * Detects cloud-sync conflict copies (including Baidu Netdisk `_YYYYMMDD_HHMMSS` & conflict directories),
+ * truncated/0-byte cipher files, broken long-name `.c9s` pairs & `.c9r` subdirectories,
  * missing vault configs, and missing `dirid.c9r` backups — without decrypting any plaintext.
  */
 export async function inspectVaultTopologyHealth(targetDir: string): Promise<VaultTopologyReport> {
@@ -41,7 +47,7 @@ export async function inspectVaultTopologyHealth(targetDir: string): Promise<Vau
   }
 
   const files: ScannedEntry[] = [];
-  const dirToChildren = new Map<string, Set<string>>();
+  const dirToChildren = new Map<string, DirChildren>();
 
   await walkTopology(resolved, resolved, files, dirToChildren);
 
@@ -49,9 +55,9 @@ export async function inspectVaultTopologyHealth(targetDir: string): Promise<Vau
   let criticalMetaCount = 0;
   let criticalMetaBytes = 0;
 
-  const rootChildren = dirToChildren.get('') ?? new Set<string>();
-  const hasVaultConfig = rootChildren.has('vault.cryptomator');
-  const hasMasterkey = rootChildren.has('masterkey.cryptomator');
+  const rootChildren = dirToChildren.get('') ?? { files: new Set<string>(), dirs: new Set<string>() };
+  const hasVaultConfig = rootChildren.files.has('vault.cryptomator');
+  const hasMasterkey = rootChildren.files.has('masterkey.cryptomator');
 
   if (!hasMasterkey) {
     issues.push({
@@ -74,13 +80,8 @@ export async function inspectVaultTopologyHealth(targetDir: string): Promise<Vau
 
   for (const file of files) {
     const base = path.posix.basename(file.relPath);
-    const isMeta = isCriticalCipherMeta(file.relPath);
-    if (isMeta) {
-      criticalMetaCount += 1;
-      criticalMetaBytes += file.fileSize;
-    }
 
-    // 1. Check cloud-sync / manual-upload conflict copies (e.g. "dir (1).c9r")
+    // 1. Check cloud-sync / manual-upload conflict copies BEFORE counting critical metadata
     if (isConflictCopyName(base)) {
       const affectsCritical = CRITICAL_CONFLICT_PREFIX_REGEX.test(base);
       issues.push({
@@ -89,13 +90,24 @@ export async function inspectVaultTopologyHealth(targetDir: string): Promise<Vau
         cipherRelPath: file.relPath,
         reason: affectsCritical
           ? '检测到关键元数据的网盘冲突副本（可能因上传未覆盖或自动备份冲突产生），建议核对后清理'
-          : '检测到疑似网盘冲突副本或非法命名密文（可能因重复上传未覆盖导致）'
+          : '检测到疑似网盘冲突副本或非法命名密文（可能因重复上传未覆盖或网盘同步冲突导致）'
       });
       continue;
     }
 
-    // 2. Check 0-byte critical metadata or truncated (< 68B) Format 8 ciphertext files
-    if (isMeta || SMALL_STRUCTURAL_META_NAMES.has(base)) {
+    const isMeta = isCriticalCipherMeta(file.relPath);
+    if (isMeta) {
+      criticalMetaCount += 1;
+      criticalMetaBytes += file.fileSize;
+    }
+
+    // 2. Check 0-byte metadata or truncated (< 68B) AES-GCM encrypted ciphertext files
+    const isUnencryptedSmallMeta =
+      SMALL_STRUCTURAL_META_NAMES.has(base) ||
+      base.endsWith('.cryptomator') ||
+      base.endsWith('.bkup');
+
+    if (isUnencryptedSmallMeta) {
       if (file.fileSize === 0) {
         issues.push({
           code: 'truncated_cipher',
@@ -114,16 +126,29 @@ export async function inspectVaultTopologyHealth(targetDir: string): Promise<Vau
     }
   }
 
-  // 3. Check long-filename `.c9s` directory pairing and `d/XX/YYYY` dirid.c9r presence
+  // 3. Check conflict directories, long-filename `.c9s` pairing, short-name `.c9r` dir nodes, and `dirid.c9r`
   for (const [dirRel, children] of dirToChildren.entries()) {
     if (!dirRel) continue;
     const segments = dirRel.split('/');
     const dirBase = segments[segments.length - 1];
 
+    // Conflict directories (e.g. `ABC.c9s (1)` or `ABC_20261215_120000.c9s`)
+    if (isConflictCopyName(dirBase)) {
+      issues.push({
+        code: 'conflict_copy',
+        severity: 'warning',
+        cipherRelPath: dirRel,
+        reason: '检测到疑似网盘冲突副本目录（可能因重复上传长文件名目录导致）'
+      });
+      continue;
+    }
+
     if (dirBase.endsWith('.c9s')) {
-      const hasName = children.has('name.c9s');
+      const hasName = children.files.has('name.c9s');
       const hasPayload =
-        children.has('contents.c9r') || children.has('dir.c9r') || children.has('symlink.c9r');
+        children.files.has('contents.c9r') ||
+        children.files.has('dir.c9r') ||
+        children.files.has('symlink.c9r');
 
       if (hasPayload && !hasName) {
         issues.push({
@@ -139,6 +164,23 @@ export async function inspectVaultTopologyHealth(targetDir: string): Promise<Vau
           cipherRelPath: dirRel,
           reason: '存在 name.c9s 但缺少对应的 contents.c9r / dir.c9r（可能上传不完整或残留空壳）'
         });
+      } else if (!hasName && !hasPayload) {
+        issues.push({
+          code: 'orphan_long_name',
+          severity: 'warning',
+          cipherRelPath: dirRel,
+          reason: '检测到空的长文件名 .c9s 目录壳（缺少 name.c9s 与数据文件），可能残留自未完成的删除或同步'
+        });
+      }
+    } else if (dirBase.endsWith('.c9r') && segments[0] === 'd') {
+      // Short-name Cryptomator directory / symlink node (must contain dir.c9r or symlink.c9r)
+      if (!children.files.has('dir.c9r') && !children.files.has('symlink.c9r')) {
+        issues.push({
+          code: 'orphan_long_name',
+          severity: 'warning',
+          cipherRelPath: dirRel,
+          reason: '密文目录节点（*.c9r 文件夹）缺少 dir.c9r 或 symlink.c9r，可能导致对应子目录无法打开'
+        });
       }
     }
 
@@ -147,8 +189,8 @@ export async function inspectVaultTopologyHealth(targetDir: string): Promise<Vau
       segments.length === 3 &&
       segments[0] === 'd' &&
       segments[1].length === 2 &&
-      children.size > 0 &&
-      !children.has('dirid.c9r')
+      (children.files.size > 0 || children.dirs.size > 0) &&
+      !children.files.has('dirid.c9r')
     ) {
       issues.push({
         code: 'missing_dirid',
@@ -198,7 +240,7 @@ async function walkTopology(
   rootDir: string,
   currentDir: string,
   filesOut: ScannedEntry[],
-  dirToChildren: Map<string, Set<string>>
+  dirToChildren: Map<string, DirChildren>
 ): Promise<void> {
   let entries;
   try {
@@ -211,17 +253,20 @@ async function walkTopology(
   const normalizedRelDir = relDir === '.' ? '' : relDir;
   let childSet = dirToChildren.get(normalizedRelDir);
   if (!childSet) {
-    childSet = new Set<string>();
+    childSet = { files: new Set<string>(), dirs: new Set<string>() };
     dirToChildren.set(normalizedRelDir, childSet);
   }
 
   for (const entry of entries) {
     if (shouldIgnoreEntry(entry.name)) continue;
-    childSet.add(entry.name);
+    // Ignore symlinks so a symlink cannot mask a missing real file
+    if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
+      childSet.dirs.add(entry.name);
       await walkTopology(rootDir, fullPath, filesOut, dirToChildren);
     } else if (entry.isFile()) {
+      childSet.files.add(entry.name);
       try {
         const stat = await fsPromises.stat(fullPath);
         const relPath = path.relative(rootDir, fullPath).split(path.sep).join('/');

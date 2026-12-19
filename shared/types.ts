@@ -45,6 +45,11 @@ export interface MountPrefixDefaults {
   fuseTInstalled: boolean;
 }
 
+export interface VaultImportDirInfo {
+  relPath: string;
+  isNestedVault: boolean;
+}
+
 export interface ImportMediaResult {
   importedCount: number;
   renamedCount: number;
@@ -737,6 +742,7 @@ export interface MediaVaultAPI {
   pickDirectory: (title: string) => Promise<string | null>;
   pickCipherFiles: (title: string) => Promise<string[]>;
   pickImportMediaFiles: (title: string) => Promise<string[]>;
+  listVaultImportDirs: (vaultId: string) => Promise<VaultImportDirInfo[]>;
   importFilesToVault: (
     vaultId: string,
     sourcePaths: string[],

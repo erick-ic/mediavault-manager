@@ -25,6 +25,7 @@ const api: MediaVaultAPI = {
   pickDirectory: (title: string) => ipcRenderer.invoke('dialog:pick-directory', title),
   pickCipherFiles: (title: string) => ipcRenderer.invoke('dialog:pick-cipher-files', title),
   pickImportMediaFiles: (title: string) => ipcRenderer.invoke('dialog:pick-import-media', title),
+  listVaultImportDirs: (vaultId: string) => ipcRenderer.invoke('vault:list-import-dirs', vaultId),
   importFilesToVault: (vaultId: string, sourcePaths: string[], targetSubDir?: string) =>
     ipcRenderer.invoke('vault:import-media', vaultId, sourcePaths, targetSubDir),
   revealMediaInFinder: (vaultId: string, mediaId: string) =>

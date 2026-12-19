@@ -26,6 +26,7 @@ export class PlainMediaScanner {
   private readonly db: VaultDatabase;
   private readonly thumbStore: EncryptedThumbnailStore;
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly activePromises = new Map<string, Promise<ScanProgress>>();
   private readonly progressMap = new Map<string, ScanProgress>();
   private readonly onProgress?: (progress: ScanProgress) => void;
   private concurrency: number;
@@ -48,6 +49,7 @@ export class PlainMediaScanner {
   }
 
   setConcurrency(value: number): void {
+    if (!Number.isFinite(value)) return;
     this.concurrency = Math.min(6, Math.max(1, Math.round(value)));
   }
 
@@ -76,9 +78,38 @@ export class PlainMediaScanner {
     }
   }
 
+  /**
+   * Aborts one vault's active scan (or all active scans when `vaultId` is omitted)
+   * and awaits complete worker drain so callers can safely close DB or delete vaults.
+   */
+  async pauseAndWait(vaultId?: string): Promise<void> {
+    if (vaultId) {
+      this.pause(vaultId);
+      const pending = this.activePromises.get(vaultId);
+      if (pending) {
+        await pending.catch(() => {});
+      }
+      return;
+    }
+
+    for (const id of Array.from(this.activeControllers.keys())) {
+      this.pause(id);
+    }
+    const allPending = Array.from(this.activePromises.values());
+    if (allPending.length > 0) {
+      await Promise.allSettled(allPending);
+    }
+  }
+
   async scan(vaultId: string, forceRebuild = false): Promise<ScanProgress> {
-    if (this.activeControllers.has(vaultId)) {
-      return this.getProgress(vaultId);
+    // If a previous scan is currently aborting, wait for it to drain before starting a new scan
+    const existingCtrl = this.activeControllers.get(vaultId);
+    if (existingCtrl) {
+      if (existingCtrl.signal.aborted) {
+        await this.pauseAndWait(vaultId);
+      } else {
+        return this.getProgress(vaultId);
+      }
     }
 
     const vault = this.db.getVault(vaultId);
@@ -108,6 +139,27 @@ export class PlainMediaScanner {
     const controller = new AbortController();
     this.activeControllers.set(vaultId, controller);
 
+    const runPromise = this.runScanInternal(vaultId, vault.mountPointPath, status.cipherRootExists, forceRebuild, controller);
+    this.activePromises.set(vaultId, runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      if (this.activeControllers.get(vaultId) === controller) {
+        this.activeControllers.delete(vaultId);
+      }
+      if (this.activePromises.get(vaultId) === runPromise) {
+        this.activePromises.delete(vaultId);
+      }
+    }
+  }
+
+  private async runScanInternal(
+    vaultId: string,
+    mountPointPath: string,
+    cipherRootExists: boolean,
+    forceRebuild: boolean,
+    controller: AbortController
+  ): Promise<ScanProgress> {
     const progress: ScanProgress = {
       vaultId,
       phase: 'discovering',
@@ -126,8 +178,8 @@ export class PlainMediaScanner {
     try {
       const discovered: DiscoveredFile[] = [];
       await this.walkDirectory(
-        vault.mountPointPath,
-        vault.mountPointPath,
+        mountPointPath,
+        mountPointPath,
         discovered,
         controller.signal,
         () => {
@@ -144,6 +196,9 @@ export class PlainMediaScanner {
       this.emit(progress);
 
       const existingMap = this.db.getExistingMediaMap(vaultId);
+      // Preload stored thumbnail IDs once asynchronously (avoids thousands of sync fs.existsSync calls)
+      const storedThumbIds = await this.thumbStore.listStoredMediaIdsAsync();
+
       const seenPaths = new Set<string>();
       const toIndex: DiscoveredFile[] = [];
       const toRestoreActive: string[] = [];
@@ -152,14 +207,17 @@ export class PlainMediaScanner {
       for (const file of discovered) {
         seenPaths.add(file.relativePath);
         const existing = existingMap.get(file.relativePath);
+        const needsThumb = file.mediaType !== 'file';
+        const thumbReady = !needsThumb || (Boolean(existing?.hasThumbnail) && storedThumbIds.has(existing!.id));
+
         const unchanged =
           !forceRebuild &&
           existing &&
+          existing.lifecycleState !== 'deleted' &&
           existing.fileSize === file.fileSize &&
           Math.abs(existing.mtimeMs - file.mtimeMs) < 2 &&
           existing.contentSha256 !== null &&
-          existing.hasThumbnail &&
-          this.thumbStore.has(existing.id);
+          thumbReady;
 
         if (unchanged) {
           progress.processedFiles += 1;
@@ -172,12 +230,12 @@ export class PlainMediaScanner {
         }
       }
 
-      if (toRestoreActive.length > 0) {
+      if (toRestoreActive.length > 0 && !controller.signal.aborted) {
         this.db.restoreActiveState(toRestoreActive);
       }
 
       // Build candidate pool of vanished active paths keyed by `${fileSize}:${sha256}`
-      // so moves & renames preserve media_id, tags, favorites, and backup state.
+      // so moves & renames preserve media_id, tags, and favorites.
       const vanishedBySignature = new Map<
         string,
         Array<{ id: string; relativePath: string; hasThumbnail: boolean }>
@@ -200,7 +258,6 @@ export class PlainMediaScanner {
       this.emit(progress);
 
       // Phase 2: Bounded concurrency hashing + metadata + encrypted thumbnail generation
-      // Commit in chunks so interruptions/crashes preserve all prior progress (resumable).
       let pendingBatch: UpsertMediaInput[] = [];
       let cursor = 0;
 
@@ -224,8 +281,24 @@ export class PlainMediaScanner {
 
           const file = toIndex[idx];
           try {
-            const existing = existingMap.get(file.relativePath);
-            const sha256 = await sha256File(file.fullPath, controller.signal);
+            const rawExisting = existingMap.get(file.relativePath);
+            // Treat previously soft-deleted rows at this path as absent so move detection still works
+            const existing =
+              rawExisting && rawExisting.lifecycleState !== 'deleted' ? rawExisting : undefined;
+
+            // Reuse existing SHA-256 when (fileSize, mtimeMs) is unchanged and we're only regenerating a missing thumbnail
+            const canReuseHash =
+              !forceRebuild &&
+              existing &&
+              existing.contentSha256 !== null &&
+              existing.fileSize === file.fileSize &&
+              Math.abs(existing.mtimeMs - file.mtimeMs) < 2;
+
+            const sha256 = canReuseHash
+              ? existing.contentSha256!
+              : await sha256File(file.fullPath, controller.signal);
+
+            if (controller.signal.aborted) break;
 
             // Check if this "new" path is actually a move or rename of a vanished active record
             if (!existing) {
@@ -238,13 +311,22 @@ export class PlainMediaScanner {
                 const newDir = path.posix.dirname(file.relativePath);
                 const eventType = oldDir === newDir ? 'renamed' : 'moved';
 
-                if (!matchedOld.hasThumbnail || !this.thumbStore.has(matchedOld.id)) {
-                  const meta = await extractMediaMetadata(file.fullPath, file.mediaType);
+                let relocatedHasThumb = matchedOld.hasThumbnail && storedThumbIds.has(matchedOld.id);
+                if (file.mediaType !== 'file' && !relocatedHasThumb) {
+                  const meta = await extractMediaMetadata(
+                    file.fullPath,
+                    file.mediaType,
+                    controller.signal
+                  );
+                  if (controller.signal.aborted) break;
                   if (meta.thumbnailJpeg) {
-                    this.thumbStore.put(matchedOld.id, meta.thumbnailJpeg);
+                    await this.thumbStore.putAsync(matchedOld.id, meta.thumbnailJpeg);
+                    storedThumbIds.add(matchedOld.id);
+                    relocatedHasThumb = true;
                   }
                 }
 
+                if (controller.signal.aborted) break;
                 this.db.relocateMedia({
                   vaultId,
                   mediaId: matchedOld.id,
@@ -253,7 +335,8 @@ export class PlainMediaScanner {
                   newFileName: file.fileName,
                   mtimeMs: file.mtimeMs,
                   modifiedAt: file.modifiedAt,
-                  eventType
+                  eventType,
+                  hasThumbnail: relocatedHasThumb
                 });
 
                 progress.movedFiles += 1;
@@ -263,17 +346,24 @@ export class PlainMediaScanner {
               }
             }
 
-            const mediaId = existing?.id ?? crypto.randomUUID();
-            const meta = await extractMediaMetadata(file.fullPath, file.mediaType);
+            const mediaId = existing?.id ?? rawExisting?.id ?? crypto.randomUUID();
+            const meta = await extractMediaMetadata(
+              file.fullPath,
+              file.mediaType,
+              controller.signal
+            );
+            if (controller.signal.aborted) break;
 
             let hasThumbnail = false;
             if (meta.thumbnailJpeg) {
-              this.thumbStore.put(mediaId, meta.thumbnailJpeg);
+              await this.thumbStore.putAsync(mediaId, meta.thumbnailJpeg);
+              storedThumbIds.add(mediaId);
               hasThumbnail = true;
-            } else if (existing?.hasThumbnail && this.thumbStore.has(mediaId)) {
+            } else if (existing?.hasThumbnail && storedThumbIds.has(mediaId)) {
               hasThumbnail = true;
             }
 
+            if (controller.signal.aborted) break;
             pendingBatch.push({
               id: mediaId,
               vaultId,
@@ -299,7 +389,7 @@ export class PlainMediaScanner {
               this.emit(progress);
             }
           } catch (err) {
-            if (err instanceof Error && err.message === 'ABORTED') {
+            if (controller.signal.aborted || (err instanceof Error && err.message === 'ABORTED')) {
               break;
             }
             progress.errorFiles += 1;
@@ -313,13 +403,20 @@ export class PlainMediaScanner {
         }
       };
 
-      const workers = Array.from({ length: Math.min(this.concurrency, Math.max(1, toIndex.length)) }, () =>
-        worker()
+      const workers = Array.from(
+        { length: Math.min(this.concurrency, Math.max(1, toIndex.length)) },
+        () => worker()
       );
       await Promise.all(workers);
 
       // Always flush completed items even when paused so next run resumes cleanly
-      flushBatch();
+      if (pendingBatch.length > 0) {
+        try {
+          flushBatch();
+        } catch (err) {
+          if (!controller.signal.aborted) throw err;
+        }
+      }
 
       if (controller.signal.aborted) {
         progress.phase = 'paused';
@@ -328,7 +425,16 @@ export class PlainMediaScanner {
         return progress;
       }
 
-      // Phase 3: Only mark missing files when a full pass finished without pause/abort
+      // Re-verify vault is still unlocked before Phase 3 so a mid-scan unmount never marks files missing
+      const currentVault = this.db.getVault(vaultId);
+      if (!currentVault || inspectVaultStatus(currentVault).lockState !== 'unlocked') {
+        progress.phase = 'paused';
+        progress.message = '检测到保险库在扫描收尾前已锁定，已安全跳过缺失标记';
+        this.emit(progress);
+        return progress;
+      }
+
+      // Phase 3: Only mark missing files when a full, error-free directory pass finished while unlocked
       progress.phase = 'finalizing';
       this.emit(progress);
 
@@ -347,7 +453,7 @@ export class PlainMediaScanner {
       this.db.updateVaultPlainScanTimestamp(vaultId, new Date().toISOString());
 
       // Automatically refresh single-file media <-> cipher mappings (fast metadata-only pass)
-      if (status.cipherRootExists) {
+      if (cipherRootExists) {
         try {
           await syncVaultCipherMappingsFast(this.db, vaultId);
         } catch {
@@ -379,12 +485,13 @@ export class PlainMediaScanner {
         return progress;
       }
       progress.phase = 'error';
-      progress.message = '扫描过程中遇到错误，原有文件未受任何影响';
+      progress.message =
+        err instanceof Error && err.message.startsWith('目录读取失败')
+          ? `${err.message}，已中止扫描以保护索引完整性`
+          : '扫描过程中遇到错误，原有文件未受任何影响';
       safeLog.error('PlainScanner', 'Plain scan failed', err);
       this.emit(progress);
       return progress;
-    } finally {
-      this.activeControllers.delete(vaultId);
     }
   }
 
@@ -400,13 +507,18 @@ export class PlainMediaScanner {
     let entries;
     try {
       entries = await fs.readdir(currentDir, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (err) {
+      if (signal.aborted) throw new Error('ABORTED');
+      const code = (err as NodeJS.ErrnoException)?.code ?? 'IO_ERROR';
+      // Propagate directory read errors instead of treating unreadable subtrees as empty
+      // (which would otherwise mark all files inside as 'missing' in Phase 3!).
+      throw new Error(`目录读取失败（${code}）`);
     }
 
     for (const entry of entries) {
       if (signal.aborted) throw new Error('ABORTED');
       if (shouldIgnoreEntry(entry.name)) continue;
+      if (entry.isSymbolicLink()) continue;
 
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {

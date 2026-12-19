@@ -9,12 +9,24 @@ import type {
   PermanentDeleteCloudResult
 } from '../../../shared/types';
 import { isCriticalCipherMeta } from '../scanner/cipherMeta';
+import { withVaultLock } from '../scanner/concurrency';
 import { sha256File } from '../security/crypto';
 import { safeLog } from '../security/logger';
+import { resolveContainedRealPathSync } from '../security/pathGuard';
 import type { VaultDatabase } from '../storage/database';
 import { syncRetainedManifestFile } from '../storage/retainedManifest';
 import type { EncryptedThumbnailStore } from '../storage/thumbnailStore';
 import { inspectVaultStatus } from './vaultManager';
+
+function redactNameIfLocked(
+  fileName: string,
+  cipherRelPath: string | null,
+  revealPlain: boolean
+): string {
+  if (revealPlain) return fileName;
+  if (cipherRelPath) return path.posix.basename(cipherRelPath);
+  return '已锁定加密文件';
+}
 
 /**
  * Dry-run preflight check for offloading confirmed backed-up media to cloud-archived state.
@@ -24,12 +36,16 @@ import { inspectVaultStatus } from './vaultManager';
  * - exact 1-to-1 cipher mapping (never candidate/ambiguous)
  * - never critical Cryptomator metadata
  * - present in the latest confirmed cloud snapshot with matching size
- * - local .c9r file exists on disk with matching size
+ * - local .c9r file exists on disk with matching size (and is not a symlink)
  */
 export function previewOffloadMedia(
   db: VaultDatabase,
   vaultId: string,
-  mediaIds: string[]
+  mediaIds: string[],
+  preloadedConfirmedEntries?: Map<
+    string,
+    { fileSize: number; cipherSha256: string; isCriticalMeta: boolean }
+  >
 ): OffloadPreviewResult {
   const vault = db.getVault(vaultId);
   if (!vault) throw new Error('保险库不存在');
@@ -39,10 +55,14 @@ export function previewOffloadMedia(
     .listChangeBatches(vaultId)
     .find((b) => b.status === 'pending_upload');
 
-  const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
-  const confirmedEntries = latestSnap
-    ? db.getSnapshotEntriesMap(latestSnap.id)
-    : new Map<string, { fileSize: number; cipherSha256: string; isCriticalMeta: boolean }>();
+  const confirmedEntries =
+    preloadedConfirmedEntries ??
+    (() => {
+      const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
+      return latestSnap
+        ? db.getSnapshotEntriesMap(latestSnap.id)
+        : new Map<string, { fileSize: number; cipherSha256: string; isCriticalMeta: boolean }>();
+    })();
 
   const cipherRoot = path.resolve(vault.cipherRootPath);
   const uniqueIds = Array.from(new Set(mediaIds));
@@ -162,8 +182,11 @@ export function previewOffloadMedia(
       continue;
     }
 
-    const fullCipherPath = path.resolve(cipherRoot, mapping.cipherRelPath);
-    if (!fullCipherPath.startsWith(cipherRoot + path.sep) || !fs.existsSync(fullCipherPath)) {
+    const fullCipherPath = resolveContainedRealPathSync(cipherRoot, mapping.cipherRelPath, {
+      requireExists: true,
+      rejectSymlink: true
+    });
+    if (!fullCipherPath) {
       skippedCount += 1;
       items.push({
         mediaId: media.id,
@@ -178,8 +201,25 @@ export function previewOffloadMedia(
       continue;
     }
 
-    const stat = fs.statSync(fullCipherPath);
-    if (stat.size !== snapEntry.fileSize) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(fullCipherPath);
+    } catch {
+      skippedCount += 1;
+      items.push({
+        mediaId: media.id,
+        fileName: media.fileName,
+        fileSize: media.fileSize,
+        cipherRelPath: mapping.cipherRelPath,
+        cipherFileSize: mapping.cipherFileSize,
+        eligible: false,
+        skipReason: 'local_cipher_missing',
+        skipMessage: '无法读取本地密文文件状态'
+      });
+      continue;
+    }
+
+    if (!stat.isFile() || stat.size !== snapEntry.fileSize) {
       skippedCount += 1;
       items.push({
         mediaId: media.id,
@@ -219,17 +259,20 @@ export function previewOffloadMedia(
 }
 
 /**
- * Executes Cloud Archive (Offload):
- * Verifies vault is locked, no pending batch exists, and each local `.c9r` matches
- * the latest confirmed snapshot's exact size & SHA-256 before unlinking the local `.c9r`.
- * Marks media as `cloud_archived` (keeping thumbnails, tags, favorites, SHA-256 & mappings)
- * and updates the authoritative retained manifest.
+ * Internal offload implementation (must be called under `withVaultLock(vaultId)`).
+ * Uses write-ahead DB persistence per item so a mid-loop error or crash NEVER leaves
+ * an unlinked `.c9r` untracked as `local` (which would otherwise cause false cloud deletions).
  */
-export async function offloadMediaToCloud(
+async function offloadMediaToCloudUnlocked(
   db: VaultDatabase,
   appDataDir: string,
   vaultId: string,
-  mediaIds: string[]
+  mediaIds: string[],
+  options?: {
+    syncManifest?: boolean;
+    confirmedEntries?: Map<string, { fileSize: number; cipherSha256: string; isCriticalMeta: boolean }>;
+    revealPlainInSkipped?: boolean;
+  }
 ): Promise<OffloadExecuteResult> {
   const vault = db.getVault(vaultId);
   if (!vault) throw new Error('保险库不存在');
@@ -239,31 +282,36 @@ export async function offloadMediaToCloud(
     throw new Error('安全限制：释放本地密文前，请先在 Cryptomator 中锁定保险库');
   }
 
-  const preview = previewOffloadMedia(db, vaultId, mediaIds);
+  const confirmedEntries =
+    options?.confirmedEntries ??
+    (() => {
+      const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
+      return latestSnap
+        ? db.getSnapshotEntriesMap(latestSnap.id)
+        : new Map<string, { fileSize: number; cipherSha256: string; isCriticalMeta: boolean }>();
+    })();
+
+  const preview = previewOffloadMedia(db, vaultId, mediaIds, confirmedEntries);
   if (preview.hasPendingBatch) {
     throw new Error(
       `安全限制：当前存在待上传批次 #${preview.pendingBatchNumber}，请先确认上传或作废该批次后再执行云端冷归档`
     );
   }
 
-  const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
-  const confirmedEntries = latestSnap ? db.getSnapshotEntriesMap(latestSnap.id) : new Map();
   const cipherRoot = path.resolve(vault.cipherRootPath);
+  const revealPlain = Boolean(options?.revealPlainInSkipped);
 
   const skipped: Array<{ mediaId: string; fileName: string; reason: string }> = [];
-  const offloadedEntries: Array<{
-    mediaId: string;
-    cipherRelPath: string;
-    cipherFileSize: number;
-    cipherSha256: string | null;
-  }> = [];
+  const offloadedIds: string[] = [];
   let reclaimedBytes = 0;
 
   for (const item of preview.items) {
+    const displayName = redactNameIfLocked(item.fileName, item.cipherRelPath, revealPlain);
+
     if (!item.eligible || !item.cipherRelPath || !item.cipherFileSize) {
       skipped.push({
         mediaId: item.mediaId,
-        fileName: item.fileName,
+        fileName: displayName,
         reason: item.skipMessage ?? '不符合释放条件'
       });
       continue;
@@ -272,17 +320,30 @@ export async function offloadMediaToCloud(
     if (isCriticalCipherMeta(item.cipherRelPath)) {
       skipped.push({
         mediaId: item.mediaId,
-        fileName: item.fileName,
+        fileName: displayName,
         reason: '命中关键元数据保护规则，已拦截'
       });
       continue;
     }
 
-    const fullCipherPath = path.resolve(cipherRoot, item.cipherRelPath);
-    if (!fullCipherPath.startsWith(cipherRoot + path.sep) || !fs.existsSync(fullCipherPath)) {
+    // Re-check vault lock state immediately before touching each ciphertext file
+    if (inspectVaultStatus(vault).lockState !== 'locked') {
       skipped.push({
         mediaId: item.mediaId,
-        fileName: item.fileName,
+        fileName: displayName,
+        reason: '检测到保险库在执行中途被解锁，已中止剩余释放操作'
+      });
+      break;
+    }
+
+    const fullCipherPath = resolveContainedRealPathSync(cipherRoot, item.cipherRelPath, {
+      requireExists: true,
+      rejectSymlink: true
+    });
+    if (!fullCipherPath) {
+      skipped.push({
+        mediaId: item.mediaId,
+        fileName: displayName,
         reason: '本地密文文件已不存在'
       });
       continue;
@@ -292,74 +353,119 @@ export async function offloadMediaToCloud(
     if (!snapEntry) {
       skipped.push({
         mediaId: item.mediaId,
-        fileName: item.fileName,
+        fileName: displayName,
         reason: '最新已确认快照中未找到该密文'
       });
       continue;
     }
 
     // Strict pre-delete SHA-256 verification against confirmed cloud snapshot
-    const actualSha = await sha256File(fullCipherPath);
+    let actualSha: string;
+    try {
+      actualSha = await sha256File(fullCipherPath);
+    } catch {
+      skipped.push({
+        mediaId: item.mediaId,
+        fileName: displayName,
+        reason: '读取本地密文计算校验和失败，为防误删已跳过'
+      });
+      continue;
+    }
+
     if (actualSha !== snapEntry.cipherSha256) {
       skipped.push({
         mediaId: item.mediaId,
-        fileName: item.fileName,
+        fileName: displayName,
         reason: '本地密文 SHA-256 与已确认云端快照不一致，为防数据丢失已拦截'
       });
       continue;
     }
 
-    try {
-      fs.unlinkSync(fullCipherPath);
-      offloadedEntries.push({
+    // Re-verify lock state after potentially long SHA-256 read
+    if (inspectVaultStatus(vault).lockState !== 'locked') {
+      skipped.push({
+        mediaId: item.mediaId,
+        fileName: displayName,
+        reason: '检测到保险库在校验中途被解锁，已中止剩余释放操作'
+      });
+      break;
+    }
+
+    // Write-ahead DB persistence: record offloaded state BEFORE unlinking disk file;
+    // roll back DB record if unlink fails.
+    db.markMediaOffloaded(vaultId, [
+      {
         mediaId: item.mediaId,
         cipherRelPath: item.cipherRelPath,
         cipherFileSize: snapEntry.fileSize,
         cipherSha256: snapEntry.cipherSha256
-      });
+      }
+    ]);
+
+    try {
+      fs.unlinkSync(fullCipherPath);
+      offloadedIds.push(item.mediaId);
       reclaimedBytes += snapEntry.fileSize;
-    } catch (err) {
+    } catch {
+      db.rollbackMediaOffload(vaultId, item.mediaId, item.cipherRelPath);
       skipped.push({
         mediaId: item.mediaId,
-        fileName: item.fileName,
-        reason: err instanceof Error ? err.message : '删除本地密文失败'
+        fileName: displayName,
+        reason: '删除本地密文失败，已自动回滚归档记录'
       });
     }
   }
 
-  if (offloadedEntries.length > 0) {
-    db.markMediaOffloaded(vaultId, offloadedEntries);
+  let retainedManifestPath: string | null = null;
+  if (options?.syncManifest !== false) {
+    const manifest = syncRetainedManifestFile(db, appDataDir, vaultId);
+    retainedManifestPath = manifest.manifestFilePath;
   }
-
-  const manifest = syncRetainedManifestFile(db, appDataDir, vaultId);
 
   safeLog.info('MediaOffload', 'Completed cloud archive offload', {
     vaultId,
-    offloadedCount: offloadedEntries.length,
+    offloadedCount: offloadedIds.length,
     reclaimedBytes,
     skippedCount: skipped.length
   });
 
   return {
-    offloadedIds: offloadedEntries.map((e) => e.mediaId),
+    offloadedIds,
     reclaimedBytes,
     skipped,
-    retainedManifestPath: manifest.manifestFilePath
+    retainedManifestPath
   };
+}
+
+/**
+ * Executes Cloud Archive (Offload):
+ * Serialized per vault with write-ahead persistence and strict SHA-256 verification.
+ */
+export async function offloadMediaToCloud(
+  db: VaultDatabase,
+  appDataDir: string,
+  vaultId: string,
+  mediaIds: string[]
+): Promise<OffloadExecuteResult> {
+  return withVaultLock(vaultId, () =>
+    offloadMediaToCloudUnlocked(db, appDataDir, vaultId, mediaIds, { syncManifest: true })
+  );
 }
 
 /**
  * Returns full details of the persisted operation queue (both Cloud Archive offload & Permanent Delete)
  * for a vault.
- * - When unlocked: strictly read-only on the vault; shows plaintext fileName, relativePath & thumbnails
- *   for visual verification before locking Cryptomator.
- * - When locked: strictly hides plaintext fileName/relativePath (zero-leak privacy) while keeping
- *   cipher paths, sizes, eligibility counts, and one-click execution ready.
  */
 export function getOffloadQueueDetail(
   db: VaultDatabase,
   vaultId: string,
-  options?: { allowLockedPlainReveal?: boolean }
+  options?: {
+    allowLockedPlainReveal?: boolean;
+    preloadedConfirmedEntries?: Map<
+      string,
+      { fileSize: number; cipherSha256: string; isCriticalMeta: boolean }
+    >;
+  }
 ): OffloadQueueDetail {
   const vault = db.getVault(vaultId);
   if (!vault) throw new Error('保险库不存在');
@@ -373,7 +479,12 @@ export function getOffloadQueueDetail(
   const queueEntries = db.listOffloadQueueEntries(vaultId);
 
   const offloadIds = queueEntries.filter((q) => q.action === 'offload').map((q) => q.mediaId);
-  const offloadPreview = previewOffloadMedia(db, vaultId, offloadIds);
+  const offloadPreview = previewOffloadMedia(
+    db,
+    vaultId,
+    offloadIds,
+    options?.preloadedConfirmedEntries
+  );
   const offloadPreviewMap = new Map(offloadPreview.items.map((it) => [it.mediaId, it]));
 
   const cipherRoot = path.resolve(vault.cipherRootPath);
@@ -421,7 +532,6 @@ export function getOffloadQueueDetail(
     deleteQueuedCount += 1;
     const isLocalFile = media.lifecycleState === 'active' && media.storageTier === 'local';
     if (!isLocalFile) {
-      // Cloud-archived or missing: no local .c9r to delete, always eligible to remove from retained set
       eligibleCount += 1;
       items.push({
         mediaId: media.id,
@@ -455,30 +565,40 @@ export function getOffloadQueueDetail(
       !db.hasIdenticalContentForSameCipherSize(
         vaultId,
         mapping.cipherFileSize,
-        media.contentSha256
+        media.contentSha256,
+        mapping.candidateCount
       )
     ) {
       eligible = false;
       skipReason = 'ambiguous_mapping';
-      skipMessage = `存在 ${mapping.candidateCount} 个同体积不同内容的候选密文，为防误删已自动跳过`;
+      skipMessage = `存在 ${mapping.candidateCount} 个同体积候选密文（含不同内容或未索引文件），为防误删已自动跳过`;
     } else if (isCriticalCipherMeta(mapping.cipherRelPath)) {
       eligible = false;
       skipReason = 'critical_meta';
       skipMessage = '命中关键元数据保护规则，禁止删除';
     } else {
-      const fullCipherPath = path.resolve(cipherRoot, mapping.cipherRelPath);
-      if (!fullCipherPath.startsWith(cipherRoot + path.sep) || !fs.existsSync(fullCipherPath)) {
+      const fullCipherPath = resolveContainedRealPathSync(cipherRoot, mapping.cipherRelPath, {
+        requireExists: true,
+        rejectSymlink: true
+      });
+      if (!fullCipherPath) {
         eligible = false;
         skipReason = 'local_cipher_missing';
         skipMessage = '本地密文文件不存在，请先刷新图库索引';
       } else {
-        const stat = fs.statSync(fullCipherPath);
-        if (stat.size !== mapping.cipherFileSize) {
+        try {
+          const stat = fs.statSync(fullCipherPath);
+          if (!stat.isFile() || stat.size !== mapping.cipherFileSize) {
+            eligible = false;
+            skipReason = 'size_mismatch';
+            skipMessage = '本地密文大小与索引映射不一致，为防误删已跳过';
+          } else {
+            actualCipherSize = stat.size;
+          }
+        } catch {
           eligible = false;
-          skipReason = 'size_mismatch';
-          skipMessage = '本地密文大小与索引映射不一致，为防误删已跳过';
-        } else {
-          actualCipherSize = stat.size;
+          skipReason = 'local_cipher_missing';
+          skipMessage = '无法读取本地密文文件状态';
         }
       }
     }
@@ -532,151 +652,215 @@ export async function executeOffloadQueue(
   db: VaultDatabase,
   thumbStore: EncryptedThumbnailStore,
   appDataDir: string,
-  vaultId: string
+  vaultId: string,
+  options?: { allowLockedPlainReveal?: boolean }
 ): Promise<OffloadExecuteResult> {
-  const vault = db.getVault(vaultId);
-  if (!vault) throw new Error('保险库不存在');
+  return withVaultLock(vaultId, async () => {
+    const vault = db.getVault(vaultId);
+    if (!vault) throw new Error('保险库不存在');
 
-  const status = inspectVaultStatus(vault);
-  if (status.lockState !== 'locked') {
-    throw new Error('安全限制：只有在保险库锁定（静止态）时才允许对密文目录执行写操作');
-  }
+    const status = inspectVaultStatus(vault);
+    if (status.lockState !== 'locked') {
+      throw new Error('安全限制：只有在保险库锁定（静止态）时才允许对密文目录执行写操作');
+    }
 
-  const queueDetail = getOffloadQueueDetail(db, vaultId);
-  if (queueDetail.hasPendingBatch) {
-    throw new Error(
-      `安全限制：当前存在待上传批次 #${queueDetail.pendingBatchNumber}，请先确认上传或作废该批次后再执行队列`
-    );
-  }
+    const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
+    const confirmedEntries = latestSnap
+      ? db.getSnapshotEntriesMap(latestSnap.id)
+      : new Map<string, { fileSize: number; cipherSha256: string; isCriticalMeta: boolean }>();
 
-  const offloadIds = queueDetail.items
-    .filter((i) => i.action === 'offload')
-    .map((i) => i.mediaId);
-  const deleteItems = queueDetail.items.filter((i) => i.action === 'delete');
+    const queueDetail = getOffloadQueueDetail(db, vaultId, {
+      allowLockedPlainReveal: options?.allowLockedPlainReveal,
+      preloadedConfirmedEntries: confirmedEntries
+    });
+    if (queueDetail.hasPendingBatch) {
+      throw new Error(
+        `安全限制：当前存在待上传批次 #${queueDetail.pendingBatchNumber}，请先确认上传或作废该批次后再执行队列`
+      );
+    }
 
-  let offloadedIds: string[] = [];
-  let reclaimedBytes = 0;
-  const skipped: Array<{ mediaId: string; fileName: string; reason: string }> = [];
+    const revealPlain = Boolean(options?.allowLockedPlainReveal);
+    const offloadIds = queueDetail.items
+      .filter((i) => i.action === 'offload')
+      .map((i) => i.mediaId);
+    const deleteItems = queueDetail.items.filter((i) => i.action === 'delete');
 
-  if (offloadIds.length > 0) {
-    const offloadRes = await offloadMediaToCloud(db, appDataDir, vaultId, offloadIds);
-    offloadedIds = offloadRes.offloadedIds;
-    reclaimedBytes += offloadRes.reclaimedBytes;
-    skipped.push(...offloadRes.skipped);
-  }
+    let offloadedIds: string[] = [];
+    let reclaimedBytes = 0;
+    const skipped: Array<{ mediaId: string; fileName: string; reason: string }> = [];
 
-  const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
-  const confirmedEntries = latestSnap ? db.getSnapshotEntriesMap(latestSnap.id) : new Map();
-  const cipherRoot = path.resolve(vault.cipherRootPath);
-
-  const deletedIds: string[] = [];
-  let deletedBytes = 0;
-  let pendingCloudDeleteCipherCount = 0;
-
-  for (const item of deleteItems) {
-    const media = db.getMediaById(item.mediaId);
-    if (!media || media.lifecycleState === 'deleted') continue;
-
-    if (!item.eligible) {
-      skipped.push({
-        mediaId: item.mediaId,
-        fileName: media.fileName,
-        reason: item.skipMessage ?? '不符合安全删除条件'
+    if (offloadIds.length > 0) {
+      const offloadRes = await offloadMediaToCloudUnlocked(db, appDataDir, vaultId, offloadIds, {
+        syncManifest: false,
+        confirmedEntries,
+        revealPlainInSkipped: revealPlain
       });
-      continue;
+      offloadedIds = offloadRes.offloadedIds;
+      reclaimedBytes += offloadRes.reclaimedBytes;
+      skipped.push(...offloadRes.skipped);
     }
 
-    const isLocalFile = media.lifecycleState === 'active' && media.storageTier === 'local';
-    if (isLocalFile) {
-      if (!item.cipherRelPath || isCriticalCipherMeta(item.cipherRelPath)) {
+    const cipherRoot = path.resolve(vault.cipherRootPath);
+    const deletedIds: string[] = [];
+    let deletedBytes = 0;
+    let pendingCloudDeleteCipherCount = 0;
+
+    for (const item of deleteItems) {
+      const media = db.getMediaById(item.mediaId);
+      if (!media || media.lifecycleState === 'deleted') continue;
+
+      const displayName = redactNameIfLocked(media.fileName, item.cipherRelPath, revealPlain);
+
+      if (!item.eligible) {
         skipped.push({
           mediaId: item.mediaId,
-          fileName: media.fileName,
-          reason: '密文路径无效或命中关键元数据保护规则'
+          fileName: displayName,
+          reason: item.skipMessage ?? '不符合安全删除条件'
         });
         continue;
       }
-      const fullCipherPath = path.resolve(cipherRoot, item.cipherRelPath);
-      if (!fullCipherPath.startsWith(cipherRoot + path.sep) || !fs.existsSync(fullCipherPath)) {
+
+      // Re-verify lock state before each permanent delete (offload step may have taken minutes)
+      if (inspectVaultStatus(vault).lockState !== 'locked') {
         skipped.push({
           mediaId: item.mediaId,
-          fileName: media.fileName,
-          reason: '本地密文文件已不存在'
+          fileName: displayName,
+          reason: '检测到保险库已被解锁，已中止剩余永久删除操作'
         });
-        continue;
+        break;
       }
-      try {
-        const stat = fs.statSync(fullCipherPath);
-        fs.unlinkSync(fullCipherPath);
-        // If this was a Cryptomator long-filename file (`<hash>.c9r/contents.c9r`),
-        // also clean up sibling `name.c9s` and the now-empty `.c9r` directory on permanent delete
-        // so Cryptomator never retains a ghost entry when unlocked.
-        if (path.basename(fullCipherPath) === 'contents.c9r') {
-          const parentDir = path.dirname(fullCipherPath);
-          const siblingName = path.join(parentDir, 'name.c9s');
-          if (fs.existsSync(siblingName)) {
-            fs.unlinkSync(siblingName);
-          }
-          try {
-            if (fs.readdirSync(parentDir).length === 0) {
-              fs.rmdirSync(parentDir);
-            }
-          } catch {
-            // ignore if directory still has other files
-          }
+
+      const isLocalFile = media.lifecycleState === 'active' && media.storageTier === 'local';
+      if (isLocalFile) {
+        if (!item.cipherRelPath || isCriticalCipherMeta(item.cipherRelPath)) {
+          skipped.push({
+            mediaId: item.mediaId,
+            fileName: displayName,
+            reason: '密文路径无效或命中关键元数据保护规则'
+          });
+          continue;
         }
-        deletedBytes += stat.size;
-        reclaimedBytes += stat.size;
-      } catch (err) {
-        skipped.push({
-          mediaId: item.mediaId,
-          fileName: media.fileName,
-          reason: err instanceof Error ? err.message : '删除本地密文失败'
+        const fullCipherPath = resolveContainedRealPathSync(cipherRoot, item.cipherRelPath, {
+          requireExists: true,
+          rejectSymlink: true
         });
-        continue;
+        if (!fullCipherPath) {
+          skipped.push({
+            mediaId: item.mediaId,
+            fileName: displayName,
+            reason: '本地密文文件已不存在'
+          });
+          continue;
+        }
+
+        try {
+          const stat = fs.statSync(fullCipherPath);
+          if (!stat.isFile() || (item.cipherFileSize !== null && stat.size !== item.cipherFileSize)) {
+            skipped.push({
+              mediaId: item.mediaId,
+              fileName: displayName,
+              reason: '本地密文体积在执行前发生变化，为防误删已拦截'
+            });
+            continue;
+          }
+
+          // Verify SHA-256 whenever we have an authoritative expected cipher hash
+          const expectedSha =
+            media.cipherMapping?.cipherSha256 ??
+            confirmedEntries.get(item.cipherRelPath)?.cipherSha256 ??
+            null;
+          if (expectedSha) {
+            const actualSha = await sha256File(fullCipherPath);
+            if (actualSha !== expectedSha) {
+              skipped.push({
+                mediaId: item.mediaId,
+                fileName: displayName,
+                reason: '本地密文 SHA-256 与索引记录不一致，为防误删已拦截'
+              });
+              continue;
+            }
+          }
+
+          if (inspectVaultStatus(vault).lockState !== 'locked') {
+            skipped.push({
+              mediaId: item.mediaId,
+              fileName: displayName,
+              reason: '检测到保险库在校验期间被解锁，已中止剩余删除操作'
+            });
+            break;
+          }
+
+          fs.unlinkSync(fullCipherPath);
+          // If this was a Cryptomator long-filename file (`<hash>.c9s/contents.c9r`),
+          // also clean up sibling `name.c9s` and the now-empty `.c9s` directory so Cryptomator
+          // never retains a ghost entry when unlocked.
+          if (path.basename(fullCipherPath) === 'contents.c9r') {
+            const parentDir = path.dirname(fullCipherPath);
+            if (
+              parentDir !== cipherRoot &&
+              parentDir.startsWith(cipherRoot + path.sep) &&
+              path.basename(parentDir).endsWith('.c9s')
+            ) {
+              const siblingName = path.join(parentDir, 'name.c9s');
+              if (fs.existsSync(siblingName)) {
+                fs.unlinkSync(siblingName);
+              }
+              try {
+                if (fs.readdirSync(parentDir).length === 0) {
+                  fs.rmdirSync(parentDir);
+                }
+              } catch {
+                // ignore if directory still has other files
+              }
+            }
+          }
+          deletedBytes += stat.size;
+          reclaimedBytes += stat.size;
+        } catch {
+          skipped.push({
+            mediaId: item.mediaId,
+            fileName: displayName,
+            reason: '删除本地密文失败'
+          });
+          continue;
+        }
       }
+
+      if (item.cipherRelPath && confirmedEntries.has(item.cipherRelPath)) {
+        pendingCloudDeleteCipherCount += 1;
+      }
+
+      // Commit DB state immediately per item BEFORE deleting encrypted thumbnail
+      db.markMediaDeleted(vaultId, [item.mediaId]);
+      thumbStore.delete(item.mediaId);
+      deletedIds.push(item.mediaId);
     }
 
-    if (item.cipherRelPath && confirmedEntries.has(item.cipherRelPath)) {
-      pendingCloudDeleteCipherCount += 1;
-    }
-    deletedIds.push(item.mediaId);
-    thumbStore.delete(item.mediaId);
-  }
+    const manifest = syncRetainedManifestFile(db, appDataDir, vaultId);
 
-  if (deletedIds.length > 0) {
-    db.markMediaDeleted(vaultId, deletedIds);
-  }
+    safeLog.info('MediaOffload', 'Executed locked operation queue', {
+      vaultId,
+      offloadedCount: offloadedIds.length,
+      deletedCount: deletedIds.length,
+      reclaimedBytes,
+      pendingCloudDeleteCipherCount,
+      skippedCount: skipped.length
+    });
 
-  const manifest = syncRetainedManifestFile(db, appDataDir, vaultId);
-
-  safeLog.info('MediaOffload', 'Executed locked operation queue', {
-    vaultId,
-    offloadedCount: offloadedIds.length,
-    deletedCount: deletedIds.length,
-    reclaimedBytes,
-    pendingCloudDeleteCipherCount,
-    skippedCount: skipped.length
+    return {
+      offloadedIds,
+      deletedIds,
+      reclaimedBytes,
+      deletedBytes,
+      pendingCloudDeleteCipherCount,
+      skipped,
+      retainedManifestPath: manifest.manifestFilePath
+    };
   });
-
-  return {
-    offloadedIds,
-    deletedIds,
-    reclaimedBytes,
-    deletedBytes,
-    pendingCloudDeleteCipherCount,
-    skipped,
-    retainedManifestPath: manifest.manifestFilePath
-  };
 }
 
 /**
  * Permanently deletes cloud-archived or missing media records from the authoritative retained set.
- * - Marks `lifecycle_state = 'deleted'` and removes thumbnails.
- * - Removes their entries from `offloaded_ciphers` so the next cipher batch scan will emit
- *   `diffType = 'deleted'` for any `.c9r` still present in the confirmed cloud snapshot,
- *   prompting the user to delete them from Baidu Netdisk as well.
- * - Immediately updates the authoritative retained manifest (excluding deleted items).
  */
 export function permanentlyDeleteCloudOrMissingMedia(
   db: VaultDatabase,
@@ -687,6 +871,15 @@ export function permanentlyDeleteCloudOrMissingMedia(
 ): PermanentDeleteCloudResult {
   const vault = db.getVault(vaultId);
   if (!vault) throw new Error('保险库不存在');
+
+  const pendingBatch = db
+    .listChangeBatches(vaultId)
+    .find((b) => b.status === 'pending_upload');
+  if (pendingBatch) {
+    throw new Error(
+      `安全限制：当前存在待上传批次 #${pendingBatch.batchNumber}，请先确认上传或作废该批次后再执行永久移除`
+    );
+  }
 
   const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
   const confirmedEntries = latestSnap ? db.getSnapshotEntriesMap(latestSnap.id) : new Map();
@@ -702,7 +895,6 @@ export function permanentlyDeleteCloudOrMissingMedia(
       continue;
     }
 
-    // Only cloud_archived or missing items should use this path; active local items must use safeDeleteMediaFiles
     if (item.lifecycleState === 'active' && item.storageTier !== 'cloud_archived') {
       failedIds.push(mediaId);
       continue;
@@ -713,11 +905,12 @@ export function permanentlyDeleteCloudOrMissingMedia(
     }
 
     deletedIds.push(mediaId);
-    thumbStore.delete(mediaId);
   }
 
+  // Commit DB state BEFORE deleting encrypted thumbnails
   if (deletedIds.length > 0) {
     db.markMediaDeleted(vaultId, deletedIds);
+    thumbStore.deleteMany(deletedIds);
   }
 
   const manifest = syncRetainedManifestFile(db, appDataDir, vaultId);

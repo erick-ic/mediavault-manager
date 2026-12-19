@@ -26,9 +26,9 @@
   video:focus-visible,
   audio:focus,
   audio:focus-visible,
-  select:focus,
-  textarea:focus,
-  input:focus,
+  select:focus:not(:focus-visible),
+  textarea:focus:not(:focus-visible),
+  input:focus:not(:focus-visible),
   button:focus:not(:focus-visible),
   a:focus:not(:focus-visible),
   [tabindex]:focus:not(:focus-visible) {
@@ -55,6 +55,9 @@
   /* Subtle accent-matched focus ring only when navigating via keyboard Tab */
   button:focus-visible,
   a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
   [tabindex]:focus-visible {
     outline: 2px solid rgba(var(--accent-rgb), 0.45);
     outline-offset: 2px;
@@ -459,21 +462,20 @@ html[data-theme="dark"] .sidebar-item-active {
 
 .glass-panel {
   position: relative;
-  top: 0;
   background: rgba(255, 255, 255, var(--glass-alpha));
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow), var(--glass-inset), 0 0 0 1px rgba(15, 23, 42, 0.04);
   transition:
-    top 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
     background-color 220ms ease,
     border-color 220ms ease;
 }
 
 .glass-panel:hover {
-  top: -2px;
+  transform: translateY(-2px);
   background: rgba(255, 255, 255, min(1, calc(var(--glass-alpha) + 0.1)));
   border-color: rgba(255, 255, 255, min(1, calc(var(--glass-specular) + 0.1)));
   box-shadow:
@@ -483,16 +485,9 @@ html[data-theme="dark"] .sidebar-item-active {
     0 0 0 1px rgba(var(--accent-rgb), 0.1);
 }
 
-/* Prevent Chromium/Electron nested backdrop-filter tile glitches during rapid scrolling */
-.glass-panel .glass-card-interactive {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-
+/* High-cardinality interactive cards omit per-card backdrop-filter to prevent GPU compositing jank while scrolling */
 .glass-card-interactive {
-  background: rgba(255, 255, 255, min(1, calc(var(--glass-alpha) + 0.04)));
-  backdrop-filter: blur(calc(var(--glass-blur) * 0.7)) saturate(var(--glass-sat));
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur) * 0.7)) saturate(var(--glass-sat));
+  background: rgba(255, 255, 255, min(1, calc(var(--glass-alpha) + 0.06)));
   transition:
     transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -684,7 +679,7 @@ html[data-theme="dark"] .splash-bar-track {
     transition: none;
   }
   .glass-panel:hover {
-    top: 0;
+    transform: none;
   }
   .glass-card-interactive:hover,
   .glass-card-interactive:active,
@@ -1030,10 +1025,10 @@ html[data-theme="dark"] select {
 }
 
 /* Harmonize common light utility classes in dark mode for complete coverage */
-html[data-theme="dark"] .text-slate-900 { color: #f8fafc !important; }
+html[data-theme="dark"] .text-slate-900:not(.keep-light-cta) { color: #f8fafc !important; }
 html[data-theme="dark"] .text-slate-800 { color: #e2e8f0 !important; }
 html[data-theme="dark"] .text-slate-700 { color: #cbd5e1 !important; }
-html[data-theme="dark"] .text-slate-600 { color: #94a3b8 !important; }
+html[data-theme="dark"] .text-slate-600 { color: #b6c2d3 !important; }
 html[data-theme="dark"] .text-slate-500 { color: #94a3b8 !important; }
 html[data-theme="dark"] .text-slate-400 { color: #7e8fa8 !important; }
 
@@ -1042,7 +1037,7 @@ html[data-theme="dark"] .hover\:text-slate-800:hover { color: #e2e8f0 !important
 html[data-theme="dark"] .hover\:text-slate-700:hover { color: #cbd5e1 !important; }
 html[data-theme="dark"] .hover\:text-slate-600:hover { color: #cbd5e1 !important; }
 
-html[data-theme="dark"] .bg-white,
+html[data-theme="dark"] .bg-white:not(.keep-light-cta),
 html[data-theme="dark"] .bg-white\/90,
 html[data-theme="dark"] .bg-white\/85,
 html[data-theme="dark"] .bg-white\/80,
@@ -1051,6 +1046,7 @@ html[data-theme="dark"] .bg-white\/70,
 html[data-theme="dark"] .bg-white\/65,
 html[data-theme="dark"] .bg-white\/60,
 html[data-theme="dark"] .bg-white\/55,
+html[data-theme="dark"] .bg-white\/50,
 html[data-theme="dark"] .bg-white\/45,
 html[data-theme="dark"] .bg-white\/40,
 html[data-theme="dark"] .bg-white\/30 {
@@ -1073,7 +1069,10 @@ html[data-theme="dark"] .hover\:bg-slate-900\/6:hover {
   background-color: rgba(255, 255, 255, 0.09) !important;
 }
 
+html[data-theme="dark"] .bg-slate-900\/\[0\.03\],
+html[data-theme="dark"] .bg-slate-900\/\[0\.04\],
 html[data-theme="dark"] .bg-slate-900\/\[0\.06\],
+html[data-theme="dark"] .bg-slate-900\/\[0\.07\],
 html[data-theme="dark"] .bg-slate-900\/5,
 html[data-theme="dark"] .bg-slate-900\/6,
 html[data-theme="dark"] .bg-slate-900\/8,
@@ -1084,6 +1083,7 @@ html[data-theme="dark"] .bg-slate-900\/12 {
 html[data-theme="dark"] .bg-slate-50,
 html[data-theme="dark"] .bg-slate-50\/60,
 html[data-theme="dark"] .bg-slate-50\/70,
+html[data-theme="dark"] .bg-slate-50\/75,
 html[data-theme="dark"] .bg-slate-100,
 html[data-theme="dark"] .bg-slate-200,
 html[data-theme="dark"] .bg-slate-200\/70,
@@ -1110,6 +1110,7 @@ html[data-theme="dark"] .divide-slate-100 > * {
 
 html[data-theme="dark"] .bg-amber-50,
 html[data-theme="dark"] .bg-amber-50\/90,
+html[data-theme="dark"] .bg-amber-50\/80,
 html[data-theme="dark"] .bg-amber-50\/75,
 html[data-theme="dark"] .bg-amber-100 {
   background-color: rgba(245, 158, 11, 0.18) !important;
@@ -1119,6 +1120,7 @@ html[data-theme="dark"] .bg-amber-100 {
 
 html[data-theme="dark"] .bg-emerald-50,
 html[data-theme="dark"] .bg-emerald-50\/90,
+html[data-theme="dark"] .bg-emerald-50\/80,
 html[data-theme="dark"] .bg-emerald-50\/60,
 html[data-theme="dark"] .bg-emerald-100 {
   background-color: rgba(16, 185, 129, 0.18) !important;
@@ -1135,6 +1137,8 @@ html[data-theme="dark"] .bg-blue-50\/70 {
 }
 
 html[data-theme="dark"] .bg-red-50,
+html[data-theme="dark"] .bg-red-50\/80,
+html[data-theme="dark"] .bg-red-50\/70,
 html[data-theme="dark"] .bg-red-50\/50,
 html[data-theme="dark"] .bg-red-100 {
   background-color: rgba(239, 68, 68, 0.2) !important;

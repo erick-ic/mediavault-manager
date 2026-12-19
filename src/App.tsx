@@ -46,6 +46,7 @@ import { ChangeBatchesView } from './components/ChangeBatchesView';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { DashboardView } from './components/DashboardView';
 import { DuplicatesView } from './components/DuplicatesView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { MediaLibraryView } from './components/MediaLibraryView';
 import { OffloadQueueView } from './components/OffloadQueueView';
 import { RestoreVerifyView } from './components/RestoreVerifyView';
@@ -232,7 +233,10 @@ export function App() {
   const [showVaultModal, setShowVaultModal] = useState(false);
   const [editingVault, setEditingVault] = useState<VaultWithStatus | null>(null);
   const [removingVault, setRemovingVault] = useState<VaultWithStatus | null>(null);
+  const [removingVaultBusy, setRemovingVaultBusy] = useState(false);
   const [deletingTag, setDeletingTag] = useState<TagRecord | null>(null);
+  const [deletingTagBusy, setDeletingTagBusy] = useState(false);
+  const [loadingMoreMedia, setLoadingMoreMedia] = useState(false);
   const [offloadQueueActions, setOffloadQueueActions] = useState<
     Record<string, OffloadQueueAction>
   >({});
@@ -249,6 +253,10 @@ export function App() {
       else next.delete(vaultId);
       return next;
     });
+  }, []);
+
+  const handleConsumeFocusMedia = useCallback(() => {
+    setFocusMediaId(null);
   }, []);
 
   useEffect(() => {
@@ -270,8 +278,11 @@ export function App() {
     position: 'before' | 'after';
   } | null>(null);
   const mediaReqSeqRef = useRef(0);
+  const statsReqSeqRef = useRef(0);
+  const settingsReqSeqRef = useRef(0);
   const recentReqSeqRef = useRef(0);
   const dupReqSeqRef = useRef(0);
+  const lastScanProgressAtRef = useRef(0);
 
   useEscClose(vaultSortMenuOpen, () => setVaultSortMenuOpen(false));
 
@@ -312,23 +323,30 @@ export function App() {
     [tags, displayedTagId]
   );
 
+  // Persist activeVaultId outside state updaters (StrictMode-pure)
+  useEffect(() => {
+    if (!appHydrated) return;
+    saveActiveVaultId(activeVaultId);
+  }, [activeVaultId, appHydrated]);
+
   const loadVaults = useCallback(async () => {
     const list = await window.mediaVault.listVaults();
     setVaults(list);
-    setActiveVaultId((prev) => {
-      const next = prev && list.some((v) => v.id === prev) ? prev : (list[0]?.id ?? null);
-      saveActiveVaultId(next);
-      return next;
-    });
+    setActiveVaultId((prev) =>
+      prev && list.some((v) => v.id === prev) ? prev : (list[0]?.id ?? null)
+    );
   }, []);
 
   const loadStatsAndTags = useCallback(async () => {
     if (!activeVault) return;
+    const reqId = ++statsReqSeqRef.current;
+    const vaultId = activeVault.id;
     const [nextStats, nextTags, queueActions] = await Promise.all([
-      window.mediaVault.getVaultStats(activeVault.id),
-      window.mediaVault.listTags(activeVault.id),
-      window.mediaVault.getOffloadQueueActions(activeVault.id)
+      window.mediaVault.getVaultStats(vaultId),
+      window.mediaVault.listTags(vaultId),
+      window.mediaVault.getOffloadQueueActions(vaultId)
     ]);
+    if (statsReqSeqRef.current !== reqId) return;
     setStats(nextStats);
     setTags(nextTags);
     setOffloadQueueActions(queueActions);
@@ -381,8 +399,6 @@ export function App() {
         offset: 0
       });
       if (mediaReqSeqRef.current === reqId) {
-        // Atomically commit section, category, tag, items & total together so switching
-        // from duplicates/other views to any library category never flashes stale content.
         if (sectionRef.current === 'library') {
           setDisplayedSection('library');
         }
@@ -398,6 +414,45 @@ export function App() {
       }
     }
   }, [activeVault, category, activeTagId, debouncedSearch, sortBy, sortOrder]);
+
+  const loadMoreMedia = useCallback(async () => {
+    if (!activeVault || activeVault.lockState !== 'unlocked') return;
+    if (loadingMoreMedia || mediaItems.length >= mediaTotal) return;
+    const reqId = mediaReqSeqRef.current;
+    setLoadingMoreMedia(true);
+    try {
+      const res = await window.mediaVault.queryMedia({
+        vaultId: activeVault.id,
+        category: displayedTagId ? 'all' : displayedCategory,
+        tagId: displayedTagId,
+        search: debouncedSearch,
+        sortBy,
+        sortOrder,
+        limit: 2000,
+        offset: mediaItems.length
+      });
+      if (mediaReqSeqRef.current === reqId && res.items.length > 0) {
+        setMediaItems((prev) => {
+          const seen = new Set(prev.map((p) => p.id));
+          const appended = res.items.filter((it) => !seen.has(it.id));
+          return appended.length > 0 ? [...prev, ...appended] : prev;
+        });
+        setMediaTotal(res.total);
+      }
+    } finally {
+      setLoadingMoreMedia(false);
+    }
+  }, [
+    activeVault,
+    loadingMoreMedia,
+    mediaItems.length,
+    mediaTotal,
+    displayedTagId,
+    displayedCategory,
+    debouncedSearch,
+    sortBy,
+    sortOrder
+  ]);
 
   const loadRecentMedia = useCallback(async () => {
     if (!activeVault || activeVault.lockState !== 'unlocked') {
@@ -493,13 +548,6 @@ export function App() {
         if (initialVault) {
           setActiveVaultId(initialVault.id);
           saveActiveVaultId(initialVault.id);
-          const [initialStats, initialTags] = await Promise.all([
-            window.mediaVault.getVaultStats(initialVault.id),
-            window.mediaVault.listTags(initialVault.id)
-          ]);
-          if (cancelled) return;
-          setStats(initialStats);
-          setTags(initialTags);
         } else {
           saveActiveVaultId(null);
         }
@@ -650,11 +698,13 @@ export function App() {
     root.style.setProperty('--glass-specular', specular.toFixed(2));
   }, [settings.liquidGlass]);
 
-  const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
+  const handleUpdateSettings = useCallback(async (patch: Partial<AppSettings>) => {
+    const reqId = ++settingsReqSeqRef.current;
     const updated = await window.mediaVault.updateSettings(patch);
+    if (settingsReqSeqRef.current !== reqId) return;
     cacheThemePreferences(updated);
     setSettings(updated);
-  };
+  }, []);
 
   useEffect(() => {
     void loadStatsAndTags();
@@ -674,20 +724,36 @@ export function App() {
     }
   }, [section, loadMedia, loadDuplicates]);
 
+  const activeVaultIdRef = useRef<string | null>(activeVaultId);
+  activeVaultIdRef.current = activeVaultId;
+  const refreshAllRef = useRef(refreshAll);
+  refreshAllRef.current = refreshAll;
+  const loadVaultsRef = useRef(loadVaults);
+  loadVaultsRef.current = loadVaults;
+
+  // Subscribe to main-process IPC events once on mount (zero listener churn on filter/search changes)
   useEffect(() => {
     const unsubProgress = window.mediaVault.onScanProgress((progress) => {
-      if (progress.vaultId === activeVaultId) {
+      if (progress.vaultId !== activeVaultIdRef.current) return;
+      const isTerminal =
+        progress.phase === 'completed' ||
+        progress.phase === 'paused' ||
+        progress.phase === 'error' ||
+        progress.phase === 'idle';
+      const now = Date.now();
+      if (isTerminal || now - lastScanProgressAtRef.current >= 120) {
+        lastScanProgressAtRef.current = now;
         setScanProgress(progress);
-        if (progress.phase === 'completed' || progress.phase === 'paused') {
-          void refreshAll();
-          void loadVaults();
-        }
+      }
+      if (progress.phase === 'completed' || progress.phase === 'paused') {
+        void refreshAllRef.current();
+        void loadVaultsRef.current();
       }
     });
 
     const unsubVault = window.mediaVault.onVaultStatusChanged((updated) => {
       setVaults((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
-      if (updated.id === activeVaultId && updated.lockState !== 'unlocked') {
+      if (updated.id === activeVaultIdRef.current && updated.lockState !== 'unlocked') {
         setMediaItems([]);
         setRecentMediaItems([]);
         setMediaTotal(0);
@@ -699,7 +765,7 @@ export function App() {
       unsubProgress();
       unsubVault();
     };
-  }, [activeVaultId, refreshAll, loadVaults]);
+  }, []);
 
   const handleSaveVault = async (input: CreateVaultInput, editId?: string) => {
     if (editId) {
@@ -714,16 +780,21 @@ export function App() {
   };
 
   const handleConfirmRemoveVault = async () => {
-    if (!removingVault) return;
+    if (!removingVault || removingVaultBusy) return;
     const targetId = removingVault.id;
-    await window.mediaVault.removeVault(targetId);
-    setRemovingVault(null);
-    setMediaItems([]);
-    setRecentMediaItems([]);
-    setMediaTotal(0);
-    setDuplicateGroups([]);
-    setStats(EMPTY_STATS);
-    await loadVaults();
+    setRemovingVaultBusy(true);
+    try {
+      await window.mediaVault.removeVault(targetId);
+      setRemovingVault(null);
+      setMediaItems([]);
+      setRecentMediaItems([]);
+      setMediaTotal(0);
+      setDuplicateGroups([]);
+      setStats(EMPTY_STATS);
+      await loadVaults();
+    } finally {
+      setRemovingVaultBusy(false);
+    }
   };
 
   const applyVaultOrder = useCallback(async (nextVaults: VaultWithStatus[]) => {
@@ -861,7 +932,7 @@ export function App() {
       {/* Left Glass Sidebar */}
       <aside className="glass-sidebar flex w-60 shrink-0 flex-col">
         <div className="titlebar-drag flex h-12 items-center justify-end gap-1.5 px-4">
-          <img src="/app-icon.png" alt="MediaVault" className="h-5 w-5" />
+          <img src="./app-icon.png" alt="MediaVault" className="h-5 w-5" />
           <span className="text-[12px] font-semibold tracking-tight text-slate-600">MediaVault</span>
         </div>
 
@@ -1382,6 +1453,7 @@ export function App() {
         <div className="titlebar-drag pointer-events-auto absolute inset-x-0 top-0 z-20 h-2.5" />
 
         <main ref={mainScrollRef} className="flex-1 overflow-y-auto">
+          <ErrorBoundary key={`${displayedSection}-${activeVault?.id ?? 'none'}`}>
           {displayedSection === 'settings' ? (
             <SettingsView
               settings={settings}
@@ -1393,7 +1465,7 @@ export function App() {
           ) : !activeVault ? (
             <div className="flex h-full flex-col items-center justify-center p-8 text-center">
               <div className="glass-panel flex max-w-md flex-col items-center rounded-3xl p-8">
-                <img src="/app-icon.png" alt="MediaVault" className="h-16 w-16" />
+                <img src="./app-icon.png" alt="MediaVault" className="h-16 w-16" />
                 <h2 className="mt-4 text-[16px] font-semibold text-slate-900">
                   欢迎使用 MediaVault Manager
                 </h2>
@@ -1463,9 +1535,11 @@ export function App() {
               allTags={tags}
               items={mediaItems}
               focusMediaId={focusMediaId}
-              onConsumeFocusMedia={() => setFocusMediaId(null)}
+              onConsumeFocusMedia={handleConsumeFocusMedia}
               total={mediaTotal}
               loading={mediaLoading}
+              loadingMore={loadingMoreMedia}
+              onLoadMore={loadMoreMedia}
               search={search}
               sortBy={sortBy}
               sortOrder={sortOrder}
@@ -1476,7 +1550,7 @@ export function App() {
               isScanning={isScanning}
               syncSpinning={syncSpinning}
               showPauseBtn={showPauseBtn}
-              onStartScan={() => void handleStartScan(false)}
+              onStartScan={() => handleStartScan(false)}
               onPauseScan={() => void handlePauseScan()}
               onRevealInFinder={(item) =>
                 void window.mediaVault.revealMediaInFinder(activeVault.id, item.id)
@@ -1558,7 +1632,7 @@ export function App() {
               groups={duplicateGroups}
               loading={duplicatesLoading}
               onRefreshStatus={handleRefreshVault}
-              onRefreshDuplicates={() => void loadDuplicates()}
+              onRefreshDuplicates={() => loadDuplicates()}
               onRevealInFinder={(item) =>
                 void window.mediaVault.revealMediaInFinder(activeVault.id, item.id)
               }
@@ -1613,7 +1687,7 @@ export function App() {
                     spotCheckSampleLimit={settings.spotCheckSampleLimit}
                     initialTab={isVisible ? initialVerifyTab : null}
                     onConsumeInitialTab={() => setInitialVerifyTab(null)}
-                    onRebuildIndex={() => void handleStartScan(true)}
+                    onRebuildIndex={() => handleStartScan(true)}
                     onBusyChange={(busy) => handleVerifyBusyChange(v.id, busy)}
                     onDatabaseImported={async () => {
                       await loadVaults();
@@ -1623,10 +1697,14 @@ export function App() {
                 </div>
               );
             })}
+          </ErrorBoundary>
         </main>
 
         {/* Floating Scan Progress / Result Toast (top-right, below toolbar so controls are never blocked) */}
-        {activeVault && scanProgress.phase !== 'idle' && scanProgress.message && (
+        {activeVault &&
+          scanProgress.vaultId === activeVault.id &&
+          scanProgress.phase !== 'idle' &&
+          scanProgress.message && (
           <div className="glass-modal fixed top-[72px] right-5 z-40 flex max-w-xl items-center gap-3 rounded-2xl border border-slate-900/8 px-4 py-3 text-[12px] text-slate-700 shadow-lg">
             <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-slate-900/[0.06] text-slate-700">
               {isScanning ? (
@@ -1699,7 +1777,11 @@ export function App() {
           '该保险库在本地索引库中的标签关联、收藏与历史批次记录将被清除'
         ]}
         confirmLabel="确认移除"
-        onCancel={() => setRemovingVault(null)}
+        busy={removingVaultBusy}
+        busyLabel="移除中…"
+        onCancel={() => {
+          if (!removingVaultBusy) setRemovingVault(null);
+        }}
         onConfirm={handleConfirmRemoveVault}
       />
 
@@ -1714,12 +1796,21 @@ export function App() {
         }
         details={['仅删除标签记录，不会影响任何媒体文件或密文备份']}
         confirmLabel="确认删除"
-        onCancel={() => setDeletingTag(null)}
+        busy={deletingTagBusy}
+        busyLabel="删除中…"
+        onCancel={() => {
+          if (!deletingTagBusy) setDeletingTag(null);
+        }}
         onConfirm={async () => {
-          if (!deletingTag) return;
+          if (!deletingTag || deletingTagBusy) return;
           const targetId = deletingTag.id;
-          setDeletingTag(null);
-          await handleDeleteTag(targetId);
+          setDeletingTagBusy(true);
+          try {
+            await handleDeleteTag(targetId);
+            setDeletingTag(null);
+          } finally {
+            setDeletingTagBusy(false);
+          }
         }}
       />
       {splashVisible && (

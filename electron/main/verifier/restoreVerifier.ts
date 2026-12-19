@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import fs from 'node:fs';
+import fs, { createReadStream } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -13,22 +13,31 @@ import type {
   VerificationProgress,
   VerificationReport
 } from '../../../shared/types';
-import { classifyMediaExt, shouldIgnoreEntry } from '../scanner/mediaProcessor';
+import { isCriticalCipherMeta } from '../scanner/cipherMeta';
+import { runWithConcurrency } from '../scanner/concurrency';
+import {
+  FFPROBE_BIN,
+  classifyMediaExt,
+  isHeifExt,
+  probeHeicDimensionsViaSips,
+  shouldIgnoreEntry
+} from '../scanner/mediaProcessor';
 import { sha256File } from '../security/crypto';
 import { safeLog } from '../security/logger';
+import { isPathOverlapRealSync } from '../security/pathGuard';
 import type { VaultDatabase } from '../storage/database';
 
 sharp.cache(false);
 
-function resolveFfprobe(): string {
-  const candidates = ['/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe', '/usr/bin/ffprobe'];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+function sampleFisherYates<T>(items: readonly T[], count: number): T[] {
+  if (items.length <= count) return [...items];
+  const copy = [...items];
+  for (let i = 0; i < count; i += 1) {
+    const j = i + Math.floor(Math.random() * (copy.length - i));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
   }
-  return 'ffprobe';
+  return copy.slice(0, count);
 }
-
-const FFPROBE_BIN = resolveFfprobe();
 
 /**
  * Verifies a cipher directory (either the local vault or an isolated restore staging folder)
@@ -42,6 +51,7 @@ export async function verifyCipherDirectoryAgainstSnapshot(
   mode: VerificationMode,
   options?: {
     concurrency?: number;
+    signal?: AbortSignal;
     onProgress?: (progress: VerificationProgress) => void;
   }
 ): Promise<VerificationReport> {
@@ -59,17 +69,14 @@ export async function verifyCipherDirectoryAgainstSnapshot(
     throw new Error('目标校验目录不存在或无法读取');
   }
 
-  // Safety boundary: restore staging MUST be an isolated directory, never the live vault
+  // Safety boundary: restore staging MUST be completely isolated from live vault cipher & mount directories
   if (mode === 'restore_staging') {
-    const liveCipher = path.resolve(vault.cipherRootPath);
-    const liveMount = path.resolve(vault.mountPointPath);
-    if (
-      resolvedTarget === liveCipher ||
-      resolvedTarget === liveMount ||
-      resolvedTarget.startsWith(liveCipher + path.sep) ||
-      liveCipher.startsWith(resolvedTarget + path.sep)
-    ) {
-      throw new Error('安全限制：恢复暂存目录必须与当前正在使用的正式保险库完全隔离，不允许重合');
+    const overlapsCipher =
+      Boolean(vault.cipherRootPath) && isPathOverlapRealSync(resolvedTarget, vault.cipherRootPath);
+    const overlapsMount =
+      Boolean(vault.mountPointPath) && isPathOverlapRealSync(resolvedTarget, vault.mountPointPath);
+    if (overlapsCipher || overlapsMount) {
+      throw new Error('安全限制：恢复暂存目录必须与当前正在使用的正式保险库（密文与挂载目录）完全隔离，不允许重合');
     }
   }
 
@@ -115,7 +122,7 @@ export async function verifyCipherDirectoryAgainstSnapshot(
       mode,
       processedFiles,
       totalFiles,
-      processedBytes,
+      processedBytes: Math.min(processedBytes, totalBytes),
       totalBytes
     });
   };
@@ -123,31 +130,33 @@ export async function verifyCipherDirectoryAgainstSnapshot(
   emitProgress(true);
 
   const concurrency = Math.max(1, Math.min(8, options?.concurrency ?? 4));
-  let cursor = 0;
 
-  const worker = async () => {
-    while (true) {
-      const idx = cursor;
-      cursor += 1;
-      if (idx >= expectedList.length) break;
-
-      const [relPath, expected] = expectedList[idx];
+  await runWithConcurrency(
+    expectedList,
+    concurrency,
+    async ([relPath, expected]) => {
+      const isMeta = expected.isCriticalMeta || isCriticalCipherMeta(relPath);
       const actual = actualFiles.get(relPath);
+      let streamedBytes = 0;
 
       if (!actual) {
-        if (mode === 'local_check' && !expected.isCriticalMeta && offloadedMap.has(relPath)) {
+        const offEntry = mode === 'local_check' ? offloadedMap.get(relPath) : undefined;
+        const offMatchesExpected =
+          Boolean(offEntry) &&
+          (!offEntry!.cipherSha256 || offEntry!.cipherSha256 === expected.cipherSha256);
+        if (mode === 'local_check' && !isMeta && offMatchesExpected) {
           offloadedCount += 1;
         } else {
           missingCount += 1;
           const isUserDeletedPendingBatch =
-            mode === 'local_check' && !expected.isCriticalMeta && deletedCipherSet.has(relPath);
+            mode === 'local_check' && !isMeta && deletedCipherSet.has(relPath);
           issues.push({
             cipherRelPath: relPath,
             status: 'missing',
-            isCriticalMeta: expected.isCriticalMeta,
+            isCriticalMeta: isMeta,
             expectedSize: expected.fileSize,
             actualSize: null,
-            reason: expected.isCriticalMeta
+            reason: isMeta
               ? '缺失关键保险库元数据文件（可能导致无法解锁）'
               : isUserDeletedPendingBatch
                 ? '你已主动彻底删除该本地文件，请前往「网盘上传批次」生成新批次以同步删除云端并更新基准'
@@ -155,14 +164,14 @@ export async function verifyCipherDirectoryAgainstSnapshot(
           });
         }
       } else if (actual.fileSize !== expected.fileSize) {
-        if (mode === 'local_check' && !expected.isCriticalMeta && noiseCipherSet.has(relPath)) {
+        if (mode === 'local_check' && !isMeta && noiseCipherSet.has(relPath)) {
           systemNoiseCount += 1;
         } else {
           corruptedCount += 1;
           issues.push({
             cipherRelPath: relPath,
             status: 'corrupted',
-            isCriticalMeta: expected.isCriticalMeta,
+            isCriticalMeta: isMeta,
             expectedSize: expected.fileSize,
             actualSize: actual.fileSize,
             reason: `文件大小不一致（预期 ${expected.fileSize} B，实际 ${actual.fileSize} B）`
@@ -171,19 +180,26 @@ export async function verifyCipherDirectoryAgainstSnapshot(
       } else {
         let actualSha: string | null = null;
         try {
-          actualSha = await sha256File(actual.fullPath);
-        } catch {
+          actualSha = await sha256File(actual.fullPath, options?.signal, (chunkLen) => {
+            streamedBytes += chunkLen;
+            processedBytes += chunkLen;
+            emitProgress(false);
+          });
+        } catch (err) {
+          if (options?.signal?.aborted || (err instanceof Error && err.message === 'ABORTED')) {
+            return;
+          }
           actualSha = null;
         }
         if (actualSha !== expected.cipherSha256) {
-          if (mode === 'local_check' && !expected.isCriticalMeta && noiseCipherSet.has(relPath)) {
+          if (mode === 'local_check' && !isMeta && noiseCipherSet.has(relPath)) {
             systemNoiseCount += 1;
           } else {
             corruptedCount += 1;
             issues.push({
               cipherRelPath: relPath,
               status: 'corrupted',
-              isCriticalMeta: expected.isCriticalMeta,
+              isCriticalMeta: isMeta,
               expectedSize: expected.fileSize,
               actualSize: actual.fileSize,
               reason:
@@ -196,20 +212,19 @@ export async function verifyCipherDirectoryAgainstSnapshot(
           okCount += 1;
           okItems.push({
             cipherRelPath: relPath,
-            isCriticalMeta: expected.isCriticalMeta,
+            isCriticalMeta: isMeta,
             fileSize: actual.fileSize
           });
         }
       }
 
       processedFiles += 1;
-      processedBytes += expected.fileSize;
+      if (streamedBytes < expected.fileSize) {
+        processedBytes += expected.fileSize - streamedBytes;
+      }
       emitProgress(false);
-    }
-  };
-
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, Math.max(1, totalFiles)) }, () => worker())
+    },
+    options?.signal
   );
 
   emitProgress(true);
@@ -293,9 +308,9 @@ export async function verifyCipherDirectoryAgainstSnapshot(
 }
 
 /**
- * Spot-checks media readability AND full-content SHA-256 integrity inside an unlocked Cryptomator directory.
- * Reading the full file stream for SHA-256 forces Cryptomator to decrypt and verify every 32 KiB AES-GCM chunk,
- * catching mid-file corruption that header-only checks (sharp.metadata / ffprobe) would miss.
+ * Spot-checks media readability AND full-stream AES-GCM decryption inside an unlocked Cryptomator directory.
+ * Always streams every sampled file end-to-end (forcing Cryptomator to decrypt & authenticate every
+ * 32 KiB AES-GCM chunk), and compares SHA-256 whenever an expected hash is present.
  */
 export async function spotCheckUnlockedMedia(
   unlockedDir: string,
@@ -332,13 +347,7 @@ export async function spotCheckUnlockedMedia(
   const allMedia: Array<{ fullPath: string; relPath: string; mediaType: MediaType }> = [];
   await walkMediaFiles(resolved, resolved, allMedia);
 
-  const selected =
-    allMedia.length <= sampleLimit
-      ? allMedia
-      : allMedia
-          .slice()
-          .sort(() => Math.random() - 0.5)
-          .slice(0, sampleLimit);
+  const selected = sampleFisherYates(allMedia, sampleLimit);
 
   let readableCount = 0;
   let hashVerifiedCount = 0;
@@ -351,31 +360,37 @@ export async function spotCheckUnlockedMedia(
     emitProgress('checking', i, selected.length, fileName);
 
     const expectedSha = expectedHashByRelPath?.get(item.relPath);
+    let streamReadOk = true;
     let hashOk = true;
 
-    if (expectedSha) {
-      try {
-        const actualSha = await sha256File(item.fullPath);
+    // Always read the full file stream end-to-end so Cryptomator verifies every 32 KiB AES-GCM chunk
+    try {
+      const actualSha = await sha256File(item.fullPath);
+      if (expectedSha) {
         if (actualSha === expectedSha) {
           hashVerifiedCount += 1;
         } else {
           hashOk = false;
           hashMismatchPaths.push(item.relPath);
         }
-      } catch {
+      }
+    } catch {
+      streamReadOk = false;
+      if (expectedSha) {
         hashOk = false;
         hashMismatchPaths.push(item.relPath);
       }
     }
 
-    const decodeOk =
-      item.mediaType === 'photo'
+    const decodeOk = !streamReadOk
+      ? false
+      : item.mediaType === 'photo'
         ? await checkPhotoReadable(item.fullPath)
         : item.mediaType === 'video'
           ? await checkVideoReadable(item.fullPath)
-          : await checkFileReadable(item.fullPath);
+          : true;
 
-    if (decodeOk && hashOk) {
+    if (streamReadOk && decodeOk && hashOk) {
       readableCount += 1;
     } else {
       unreadablePaths.push(item.relPath);
@@ -404,36 +419,42 @@ export async function spotCheckUnlockedMedia(
   };
 }
 
-async function checkFileReadable(fullPath: string): Promise<boolean> {
-  let handle: fsPromises.FileHandle | null = null;
-  try {
-    handle = await fsPromises.open(fullPath, 'r');
-    const buf = Buffer.alloc(64);
-    await handle.read(buf, 0, buf.length, 0);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    await handle?.close().catch(() => {});
-  }
-}
-
 async function checkPhotoReadable(fullPath: string): Promise<boolean> {
-  try {
-    const inputBuf = await fsPromises.readFile(fullPath);
-    const meta = await sharp(inputBuf, { failOn: 'error' }).metadata();
-    return Boolean(meta.width && meta.height);
-  } catch {
-    return false;
+  // Handle Apple HEIC/HEIF natively via macOS sips (prebuilt sharp/libvips lacks HEVC decoder)
+  if (process.platform === 'darwin' && isHeifExt(fullPath)) {
+    const dims = await probeHeicDimensionsViaSips(fullPath);
+    return Boolean(dims.width && dims.height);
   }
+
+  // Stream into sharp so we don't buffer huge photos in RAM or mmap /Volumes/* handles
+  return new Promise<boolean>((resolve) => {
+    const stream = createReadStream(fullPath);
+    const transformer = sharp({ failOn: 'truncated' });
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      stream.destroy();
+      resolve(ok);
+    };
+
+    stream.on('error', () => finish(false));
+    transformer.on('error', () => finish(false));
+    stream.pipe(transformer);
+
+    transformer
+      .metadata()
+      .then((meta) => finish(Boolean(meta.width && meta.height)))
+      .catch(() => finish(false));
+  });
 }
 
 async function checkVideoReadable(fullPath: string): Promise<boolean> {
   return new Promise((resolve) => {
     execFile(
       FFPROBE_BIN,
-      ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name', '-of', 'json', fullPath],
-      { timeout: 10_000 },
+      ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', path.resolve(fullPath)],
+      { timeout: 15_000 },
       (err, stdout) => {
         if (err) {
           resolve(false);
@@ -463,13 +484,18 @@ async function walkAllFiles(
   }
   for (const entry of entries) {
     if (shouldIgnoreEntry(entry.name)) continue;
+    if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
       await walkAllFiles(rootDir, fullPath, out);
     } else if (entry.isFile()) {
-      const stat = await fsPromises.stat(fullPath);
-      const rel = path.relative(rootDir, fullPath).split(path.sep).join('/');
-      out.set(rel, { fullPath, fileSize: stat.size });
+      try {
+        const stat = await fsPromises.stat(fullPath);
+        const rel = path.relative(rootDir, fullPath).split(path.sep).join('/');
+        out.set(rel, { fullPath, fileSize: stat.size });
+      } catch {
+        // Skip transient unreadable file instead of aborting entire verification
+      }
     }
   }
 }
@@ -487,6 +513,7 @@ async function walkMediaFiles(
   }
   for (const entry of entries) {
     if (shouldIgnoreEntry(entry.name)) continue;
+    if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
       await walkMediaFiles(rootDir, fullPath, out);

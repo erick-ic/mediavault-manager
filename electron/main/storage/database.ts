@@ -30,7 +30,31 @@ import type {
   VerificationMode
 } from '../../../shared/types';
 import { safeLog } from '../security/logger';
+import { assertHexKey32 } from '../security/pathGuard';
 import { shouldIgnoreEntry } from '../scanner/mediaProcessor';
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const VALID_ACCENT_SET = new Set<AppSettings['accentColor']>([
+  'ink',
+  'blue',
+  'indigo',
+  'violet',
+  'klein',
+  'emerald',
+  'cyan',
+  'orange',
+  'pink',
+  'rose',
+  'slate',
+  'custom'
+]);
+const VALID_GLASS_PRESET_SET = new Set<AppSettings['liquidGlass']['preset']>([
+  'minimal',
+  'subtle',
+  'standard',
+  'crystal',
+  'custom'
+]);
 
 export interface UpsertMediaInput {
   id?: string;
@@ -54,11 +78,13 @@ export class VaultDatabase {
   private readonly db: Database.Database;
 
   constructor(dbPath: string, dbKeyHex: string) {
+    assertHexKey32(dbKeyHex, 'dbKeyHex');
     fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     this.db = new Database(dbPath);
     // Enable SQLCipher AES-256 encryption before any reads/writes
     this.db.pragma(`cipher='sqlcipher'`);
     this.db.pragma(`key="x'${dbKeyHex}'"`);
+    this.db.pragma('busy_timeout = 5000');
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('synchronous = NORMAL');
@@ -381,6 +407,21 @@ export class VaultDatabase {
       });
       initTx();
     }
+
+    // Performance & FK cascade indexes across hot query paths
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_media_tags_tag_media ON media_tags(tag_id, media_id);
+      CREATE INDEX IF NOT EXISTS idx_media_vault_state_mod ON media_items(vault_id, lifecycle_state, modified_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_media_vault_state_fav ON media_items(vault_id, lifecycle_state, is_favorite);
+      CREATE INDEX IF NOT EXISTS idx_media_events_media ON media_events(media_id);
+      CREATE INDEX IF NOT EXISTS idx_media_events_vault ON media_events(vault_id);
+      CREATE INDEX IF NOT EXISTS idx_cipher_snapshots_vault_conf ON cipher_snapshots(vault_id, is_confirmed, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_change_batches_target_snap ON change_batches(target_snapshot_id);
+      CREATE INDEX IF NOT EXISTS idx_batch_media_links_media ON batch_media_links(media_id);
+      CREATE INDEX IF NOT EXISTS idx_restore_verifications_vault_time ON restore_verifications(vault_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_cipher_map_vault_size ON media_cipher_mappings(vault_id, cipher_file_size);
+      CREATE INDEX IF NOT EXISTS idx_offloaded_media_id ON offloaded_ciphers(media_id);
+    `);
   }
 
   // ---- Vaults ----
@@ -408,16 +449,26 @@ export class VaultDatabase {
   createVault(input: CreateVaultInput): VaultRecord {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    const maxRow = this.db
-      .prepare(`SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM vaults`)
-      .get() as { max_order: number };
-    const nextOrder = (maxRow?.max_order ?? -1) + 1;
-    this.db
-      .prepare(
-        `INSERT INTO vaults (id, name, cipher_root_path, mount_point_path, sort_order, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(id, input.name.trim(), input.cipherRootPath.trim(), input.mountPointPath.trim(), nextOrder, now);
+    const tx = this.db.transaction(() => {
+      const maxRow = this.db
+        .prepare(`SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM vaults`)
+        .get() as { max_order: number };
+      const nextOrder = (maxRow?.max_order ?? -1) + 1;
+      this.db
+        .prepare(
+          `INSERT INTO vaults (id, name, cipher_root_path, mount_point_path, sort_order, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.name.trim(),
+          input.cipherRootPath.trim(),
+          input.mountPointPath.trim(),
+          nextOrder,
+          now
+        );
+    });
+    tx();
     return this.getVault(id)!;
   }
 
@@ -528,7 +579,7 @@ export class VaultDatabase {
     const results: Array<{ id: string; isNew: boolean }> = [];
 
     const findByPath = this.db.prepare(
-      `SELECT id FROM media_items WHERE vault_id = ? AND relative_path = ?`
+      `SELECT id, file_size, mtime_ms, content_sha256, lifecycle_state FROM media_items WHERE vault_id = ? AND relative_path = ?`
     );
     const insertStmt = this.db.prepare(`
       INSERT INTO media_items (
@@ -550,7 +601,9 @@ export class VaultDatabase {
           has_thumbnail = ?
       WHERE id = ?
     `);
-    const delOffloadStmt = this.db.prepare(`DELETE FROM offloaded_ciphers WHERE media_id = ?`);
+    const delOffloadStmt = this.db.prepare(
+      `DELETE FROM offloaded_ciphers WHERE vault_id = ? AND media_id = ?`
+    );
     const eventStmt = this.db.prepare(`
       INSERT INTO media_events (id, vault_id, media_id, event_type, old_path, new_path, occurred_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -558,8 +611,23 @@ export class VaultDatabase {
 
     const tx = this.db.transaction((batch: UpsertMediaInput[]) => {
       for (const item of batch) {
-        const existing = findByPath.get(item.vaultId, item.relativePath) as { id: string } | undefined;
+        const existing = findByPath.get(item.vaultId, item.relativePath) as
+          | {
+              id: string;
+              file_size: number;
+              mtime_ms: number;
+              content_sha256: string | null;
+              lifecycle_state: string;
+            }
+          | undefined;
         if (existing) {
+          const contentChanged =
+            existing.lifecycle_state !== 'active' ||
+            Number(existing.file_size) !== item.fileSize ||
+            Number(existing.mtime_ms) !== item.mtimeMs ||
+            (existing.content_sha256 !== null &&
+              item.contentSha256 !== null &&
+              existing.content_sha256 !== item.contentSha256);
           updateStmt.run(
             item.fileName,
             item.mediaType,
@@ -577,16 +645,18 @@ export class VaultDatabase {
             item.hasThumbnail ? 1 : 0,
             existing.id
           );
-          delOffloadStmt.run(existing.id);
-          eventStmt.run(
-            crypto.randomUUID(),
-            item.vaultId,
-            existing.id,
-            'modified',
-            item.relativePath,
-            item.relativePath,
-            now
-          );
+          delOffloadStmt.run(item.vaultId, existing.id);
+          if (contentChanged) {
+            eventStmt.run(
+              crypto.randomUUID(),
+              item.vaultId,
+              existing.id,
+              'modified',
+              item.relativePath,
+              item.relativePath,
+              now
+            );
+          }
           results.push({ id: existing.id, isNew: false });
         } else {
           const id = item.id ?? crypto.randomUUID();
@@ -680,23 +750,37 @@ export class VaultDatabase {
     mtimeMs: number;
     modifiedAt: string;
     eventType: 'renamed' | 'moved';
+    hasThumbnail?: boolean;
   }): void {
     const now = new Date().toISOString();
+    // Moving/renaming a file inside Cryptomator creates a new ciphertext path,
+    // so backup_state must reset to 'unbacked_up' until the next confirmed cipher batch.
+    const deleteStaleDeletedAtTarget = this.db.prepare(`
+      DELETE FROM media_items
+      WHERE vault_id = ? AND relative_path = ? AND lifecycle_state = 'deleted' AND id != ?
+    `);
     const updateStmt = this.db.prepare(`
       UPDATE media_items
-      SET relative_path = ?, file_name = ?, mtime_ms = ?, modified_at = ?, lifecycle_state = 'active'
+      SET relative_path = ?, file_name = ?, mtime_ms = ?, modified_at = ?,
+          lifecycle_state = 'active', backup_state = 'unbacked_up',
+          has_thumbnail = CASE WHEN ? IS NOT NULL THEN ? ELSE has_thumbnail END
       WHERE id = ? AND vault_id = ?
     `);
     const eventStmt = this.db.prepare(`
       INSERT INTO media_events (id, vault_id, media_id, event_type, old_path, new_path, occurred_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
+    const thumbVal =
+      typeof params.hasThumbnail === 'boolean' ? (params.hasThumbnail ? 1 : 0) : null;
     const tx = this.db.transaction(() => {
+      deleteStaleDeletedAtTarget.run(params.vaultId, params.newRelativePath, params.mediaId);
       updateStmt.run(
         params.newRelativePath,
         params.newFileName,
         params.mtimeMs,
         params.modifiedAt,
+        thumbVal,
+        thumbVal,
         params.mediaId,
         params.vaultId
       );
@@ -759,7 +843,13 @@ export class VaultDatabase {
        WHERE id = ? AND vault_id = ? AND lifecycle_state = 'missing'`
     );
     const updateStmt = this.db.prepare(
-      `UPDATE media_items SET lifecycle_state = 'deleted', has_thumbnail = 0 WHERE id = ? AND vault_id = ?`
+      `UPDATE media_items SET lifecycle_state = 'deleted', storage_tier = 'local', offloaded_at = NULL, has_thumbnail = 0 WHERE id = ? AND vault_id = ?`
+    );
+    const delOffloadStmt = this.db.prepare(
+      `DELETE FROM offloaded_ciphers WHERE vault_id = ? AND media_id = ?`
+    );
+    const delQueueStmt = this.db.prepare(
+      `DELETE FROM offload_queue WHERE vault_id = ? AND media_id = ?`
     );
     const eventStmt = this.db.prepare(`
       INSERT INTO media_events (id, vault_id, media_id, event_type, old_path, new_path, occurred_at)
@@ -771,6 +861,8 @@ export class VaultDatabase {
         const row = findStmt.get(id, vaultId) as { id: string; relative_path: string } | undefined;
         if (row) {
           updateStmt.run(id, vaultId);
+          delOffloadStmt.run(vaultId, id);
+          delQueueStmt.run(vaultId, id);
           eventStmt.run(crypto.randomUUID(), vaultId, id, row.relative_path, now);
           count += 1;
         }
@@ -806,12 +898,12 @@ export class VaultDatabase {
 
   toggleFavorite(mediaId: string): boolean {
     const row = this.db
-      .prepare(`SELECT is_favorite FROM media_items WHERE id = ?`)
+      .prepare(
+        `UPDATE media_items SET is_favorite = 1 - is_favorite WHERE id = ? RETURNING is_favorite`
+      )
       .get(mediaId) as { is_favorite: number } | undefined;
     if (!row) throw new Error('Media item not found');
-    const next = row.is_favorite ? 0 : 1;
-    this.db.prepare(`UPDATE media_items SET is_favorite = ? WHERE id = ?`).run(next, mediaId);
-    return Boolean(next);
+    return Boolean(row.is_favorite);
   }
 
   listTags(vaultId: string): TagRecord[] {
@@ -842,7 +934,20 @@ export class VaultDatabase {
       .prepare(`SELECT id, name, color FROM tags WHERE name = ?`)
       .get(trimmed) as { id: string; name: string; color: string } | undefined;
     if (existing) {
-      return { id: existing.id, name: existing.name, color: existing.color, mediaCount: 0 };
+      const cntRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM media_tags mt
+           JOIN media_items m ON m.id = mt.media_id
+           WHERE mt.tag_id = ? AND m.lifecycle_state = 'active'`
+        )
+        .get(existing.id) as { cnt: number };
+      return {
+        id: existing.id,
+        name: existing.name,
+        color: existing.color,
+        mediaCount: Number(cntRow?.cnt ?? 0)
+      };
     }
     const id = crypto.randomUUID();
     this.db.prepare(`INSERT INTO tags (id, name, color) VALUES (?, ?, ?)`).run(id, trimmed, color);
@@ -871,72 +976,104 @@ export class VaultDatabase {
   private getTagsForMediaIds(mediaIds: string[]): Map<string, TagRecord[]> {
     const map = new Map<string, TagRecord[]>();
     if (mediaIds.length === 0) return map;
-    const placeholders = mediaIds.map(() => '?').join(',');
-    const rows = this.db
-      .prepare(
-        `SELECT mt.media_id, t.id, t.name, t.color
-         FROM media_tags mt
-         JOIN tags t ON t.id = mt.tag_id
-         WHERE mt.media_id IN (${placeholders})
-         ORDER BY t.name ASC`
-      )
-      .all(...mediaIds) as Array<Record<string, unknown>>;
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < mediaIds.length; i += CHUNK_SIZE) {
+      const slice = mediaIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = slice.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT mt.media_id, t.id, t.name, t.color
+           FROM media_tags mt
+           JOIN tags t ON t.id = mt.tag_id
+           WHERE mt.media_id IN (${placeholders})
+           ORDER BY t.name ASC`
+        )
+        .all(...slice) as Array<Record<string, unknown>>;
 
-    for (const r of rows) {
-      const mId = String(r.media_id);
-      const list = map.get(mId) ?? [];
-      list.push({
-        id: String(r.id),
-        name: String(r.name),
-        color: String(r.color),
-        mediaCount: 0
-      });
-      map.set(mId, list);
+      for (const r of rows) {
+        const mId = String(r.media_id);
+        const list = map.get(mId) ?? [];
+        list.push({
+          id: String(r.id),
+          name: String(r.name),
+          color: String(r.color),
+          mediaCount: 0
+        });
+        map.set(mId, list);
+      }
     }
     return map;
   }
 
   getDuplicateGroups(vaultId: string): DuplicateGroup[] {
-    const dupHashes = this.db
+    const rows = this.db
       .prepare(
-        `SELECT content_sha256, MAX(file_size) AS file_size, COUNT(*) AS cnt
-         FROM media_items
-         WHERE vault_id = ? AND lifecycle_state = 'active' AND content_sha256 IS NOT NULL
-         GROUP BY content_sha256
-         HAVING COUNT(*) >= 2
-         ORDER BY (MAX(file_size) * (COUNT(*) - 1)) DESC`
+        `WITH dup_hashes AS (
+           SELECT content_sha256, MAX(file_size) AS max_file_size, COUNT(*) AS cnt
+           FROM media_items
+           WHERE vault_id = ? AND lifecycle_state = 'active' AND content_sha256 IS NOT NULL
+           GROUP BY content_sha256
+           HAVING COUNT(*) >= 2
+         )
+         SELECT m.*, dh.max_file_size AS dup_file_size, (dh.max_file_size * (dh.cnt - 1)) AS dup_reclaimable
+         FROM media_items m
+         JOIN dup_hashes dh ON dh.content_sha256 = m.content_sha256
+         WHERE m.vault_id = ? AND m.lifecycle_state = 'active'
+         ORDER BY dup_reclaimable DESC, m.content_sha256 ASC, m.modified_at ASC`
       )
-      .all(vaultId) as Array<{ content_sha256: string; file_size: number; cnt: number }>;
+      .all(vaultId, vaultId) as Array<Record<string, unknown>>;
 
-    if (dupHashes.length === 0) return [];
+    if (rows.length === 0) return [];
 
-    const itemStmt = this.db.prepare(
-      `SELECT * FROM media_items
-       WHERE vault_id = ? AND lifecycle_state = 'active' AND content_sha256 = ?
-       ORDER BY modified_at ASC`
-    );
-
-    const groups: DuplicateGroup[] = [];
+    const groupMap = new Map<string, DuplicateGroup>();
     const allIds: string[] = [];
-    for (const h of dupHashes) {
-      const rows = itemStmt.all(vaultId, h.content_sha256) as Array<Record<string, unknown>>;
-      const items = rows.map((r) => this.mapMediaRow(r));
-      for (const it of items) allIds.push(it.id);
-      groups.push({
-        contentSha256: h.content_sha256,
-        fileSize: Number(h.file_size),
-        reclaimableBytes: Number(h.file_size) * Math.max(0, items.length - 1),
-        items
-      });
+    for (const r of rows) {
+      const item = this.mapMediaRow(r);
+      allIds.push(item.id);
+      const sha = String(r.content_sha256);
+      let group = groupMap.get(sha);
+      if (!group) {
+        group = {
+          contentSha256: sha,
+          fileSize: Number(r.dup_file_size ?? item.fileSize),
+          reclaimableBytes: Number(r.dup_reclaimable ?? 0),
+          items: []
+        };
+        groupMap.set(sha, group);
+      }
+      group.items.push(item);
     }
 
+    const groups = Array.from(groupMap.values());
     const tagsMap = this.getTagsForMediaIds(allIds);
     for (const g of groups) {
+      g.reclaimableBytes = g.fileSize * Math.max(0, g.items.length - 1);
       for (const item of g.items) {
         item.tags = tagsMap.get(item.id) ?? [];
       }
     }
     return groups;
+  }
+
+  /**
+   * Lightweight media lookup for hot custom protocol handlers (`mv-thumb://`, `mv-media://`)
+   * avoiding 3-table joins and tag queries.
+   */
+  getMediaAccessInfo(
+    mediaId: string
+  ): { id: string; vaultId: string; relativePath: string; mimeExt: string } | null {
+    const row = this.db
+      .prepare(`SELECT id, vault_id, relative_path, mime_ext FROM media_items WHERE id = ?`)
+      .get(mediaId) as
+      | { id: string; vault_id: string; relative_path: string; mime_ext: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      vaultId: String(row.vault_id),
+      relativePath: String(row.relative_path),
+      mimeExt: String(row.mime_ext)
+    };
   }
 
   getMediaById(mediaId: string): MediaItem | null {
@@ -993,8 +1130,9 @@ export class VaultDatabase {
     }
 
     if (options.search && options.search.trim().length > 0) {
-      const pattern = `%${options.search.trim()}%`;
-      conditions.push(`(m.file_name LIKE ? OR m.relative_path LIKE ?)`);
+      const escaped = options.search.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const pattern = `%${escaped}%`;
+      conditions.push(`(m.file_name LIKE ? ESCAPE '\\' OR m.relative_path LIKE ? ESCAPE '\\')`);
       params.push(pattern, pattern);
     }
 
@@ -1096,7 +1234,12 @@ export class VaultDatabase {
       .get(vaultId) as { pending_batches: number; last_confirmed_at: string | null };
 
     const queueRow = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM offload_queue WHERE vault_id = ?`)
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM offload_queue q
+         JOIN media_items m ON m.id = q.media_id
+         WHERE q.vault_id = ? AND m.lifecycle_state != 'deleted'`
+      )
       .get(vaultId) as { cnt: number };
 
     return {
@@ -1254,11 +1397,6 @@ export class VaultDatabase {
       }
     }
 
-    const nextNumRow = this.db
-      .prepare(`SELECT COALESCE(MAX(batch_number), 0) + 1 AS next_num FROM change_batches WHERE vault_id = ?`)
-      .get(params.vaultId) as { next_num: number };
-    const batchNumber = Number(nextNumRow.next_num);
-
     const insertSnap = this.db.prepare(`
       INSERT INTO cipher_snapshots (id, vault_id, total_files, total_bytes, total_folders, d_folders, is_confirmed, created_at)
       VALUES (?, ?, ?, ?, ?, ?, 0, ?)
@@ -1286,6 +1424,13 @@ export class VaultDatabase {
     `);
 
     const tx = this.db.transaction(() => {
+      const nextNumRow = this.db
+        .prepare(
+          `SELECT COALESCE(MAX(batch_number), 0) + 1 AS next_num FROM change_batches WHERE vault_id = ?`
+        )
+        .get(params.vaultId) as { next_num: number };
+      const batchNumber = Number(nextNumRow.next_num);
+
       insertSnap.run(
         snapshotId,
         params.vaultId,
@@ -1354,6 +1499,20 @@ export class VaultDatabase {
       .prepare(`SELECT * FROM change_batches WHERE id = ?`)
       .get(batchId) as Record<string, unknown> | undefined;
     return row ? this.mapBatchRow(row) : null;
+  }
+
+  /**
+   * Lightweight query returning only added/modified cipher paths in a batch (avoids loading
+   * linked media, full snapshot summaries, or touching the filesystem).
+   */
+  getBatchChangedCipherPaths(batchId: string): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT cipher_rel_path FROM batch_cipher_diffs
+         WHERE batch_id = ? AND diff_type IN ('added', 'modified')`
+      )
+      .all(batchId) as Array<{ cipher_rel_path: string }>;
+    return new Set(rows.map((r) => String(r.cipher_rel_path)));
   }
 
   getChangeBatchDetail(batchId: string, includePlainMedia: boolean): ChangeBatchDetail | null {
@@ -1668,6 +1827,7 @@ export class VaultDatabase {
     string,
     {
       cipherRelPath: string;
+      allRelPaths: string[];
       fileSize: number;
       isCriticalMeta: boolean;
       lastSeenBatchNumber: number | null;
@@ -1678,6 +1838,7 @@ export class VaultDatabase {
       string,
       {
         cipherRelPath: string;
+        allRelPaths: string[];
         fileSize: number;
         isCriticalMeta: boolean;
         lastSeenBatchNumber: number | null;
@@ -1685,7 +1846,7 @@ export class VaultDatabase {
       }
     >();
 
-    // 1. All historical snapshot entries for this vault (newest batch first)
+    // 1. Confirmed/non-cancelled historical snapshot entries for this vault (newest batch first)
     const snapRows = this.db
       .prepare(
         `SELECT ce.cipher_rel_path, ce.file_size, ce.cipher_sha256, ce.is_critical_meta,
@@ -1693,16 +1854,27 @@ export class VaultDatabase {
          FROM cipher_entries ce
          JOIN cipher_snapshots cs ON cs.id = ce.snapshot_id
          LEFT JOIN change_batches cb ON cb.target_snapshot_id = cs.id
-         WHERE cs.vault_id = ? AND ce.cipher_sha256 IS NOT NULL
+         WHERE cs.vault_id = ?
+           AND ce.cipher_sha256 IS NOT NULL
+           AND (cs.is_confirmed = 1 OR (cb.id IS NOT NULL AND cb.status != 'cancelled'))
          ORDER BY COALESCE(cb.batch_number, 0) DESC, cs.created_at DESC`
       )
       .all(vaultId) as Array<Record<string, unknown>>;
 
     for (const r of snapRows) {
       const sha = String(r.cipher_sha256);
-      if (!sha || map.has(sha)) continue;
+      if (!sha) continue;
+      const relPath = String(r.cipher_rel_path);
+      const existing = map.get(sha);
+      if (existing) {
+        if (!existing.allRelPaths.includes(relPath)) {
+          existing.allRelPaths.push(relPath);
+        }
+        continue;
+      }
       map.set(sha, {
-        cipherRelPath: String(r.cipher_rel_path),
+        cipherRelPath: relPath,
+        allRelPaths: [relPath],
         fileSize: Number(r.file_size),
         isCriticalMeta: Boolean(r.is_critical_meta),
         lastSeenBatchNumber:
@@ -1729,15 +1901,20 @@ export class VaultDatabase {
     for (const r of delRows) {
       const sha = String(r.cipher_sha256);
       if (!sha) continue;
+      const relPath = String(r.cipher_rel_path);
       const existing = map.get(sha);
       const delBatch = Number(r.batch_number);
       if (existing) {
+        if (!existing.allRelPaths.includes(relPath)) {
+          existing.allRelPaths.push(relPath);
+        }
         if (existing.deletedInBatchNumber === null || delBatch > existing.deletedInBatchNumber) {
           existing.deletedInBatchNumber = delBatch;
         }
       } else {
         map.set(sha, {
-          cipherRelPath: String(r.cipher_rel_path),
+          cipherRelPath: relPath,
+          allRelPaths: [relPath],
           fileSize: Number(r.file_size),
           isCriticalMeta: Boolean(r.is_critical_meta),
           lastSeenBatchNumber: null,
@@ -1797,35 +1974,65 @@ export class VaultDatabase {
   }
 
   /**
-   * Flushes WAL and writes a clean, consistent plaintext SQLite copy to `tempPlainPath`
-   * (caller must immediately encrypt with passphrase and unlink the temporary copy).
+   * Flushes WAL and writes a clean, SQLCipher-encrypted copy directly rekeyed to `targetKeyHex`.
+   * Zero plaintext SQLite bytes ever touch disk.
    */
-  exportUnencryptedTempCopy(tempPlainPath: string, currentDbKeyHex: string): void {
+  exportEncryptedCopyWithKey(
+    tempEncryptedPath: string,
+    currentDbKeyHex: string,
+    targetKeyHex: string
+  ): void {
+    assertHexKey32(currentDbKeyHex, 'currentDbKeyHex');
+    assertHexKey32(targetKeyHex, 'targetKeyHex');
     this.db.pragma('wal_checkpoint(TRUNCATE)');
-    if (fs.existsSync(tempPlainPath)) {
-      fs.unlinkSync(tempPlainPath);
+    if (fs.existsSync(tempEncryptedPath)) {
+      fs.unlinkSync(tempEncryptedPath);
     }
-    const escaped = tempPlainPath.replace(/'/g, "''");
+    const escaped = tempEncryptedPath.replace(/'/g, "''");
     this.db.exec(`VACUUM INTO '${escaped}'`);
 
-    const copyDb = new Database(tempPlainPath);
+    const copyDb = new Database(tempEncryptedPath);
     try {
       copyDb.pragma(`cipher='sqlcipher'`);
       copyDb.pragma(`key="x'${currentDbKeyHex}'"`);
-      copyDb.pragma(`rekey=''`);
+      copyDb.pragma(`rekey="x'${targetKeyHex}'"`);
     } finally {
       copyDb.close();
     }
   }
 
   /**
-   * Imports a plaintext SQLite file into a fresh SQLCipher-encrypted target file using `dbKeyHex`.
+   * Rekeys an already-SQLCipher-encrypted database file directly from `sourceKeyHex` to `targetKeyHex`.
+   * Zero plaintext SQLite bytes ever touch disk.
+   */
+  static rekeyEncryptedDb(
+    encryptedDbPath: string,
+    sourceKeyHex: string,
+    targetKeyHex: string
+  ): void {
+    assertHexKey32(sourceKeyHex, 'sourceKeyHex');
+    assertHexKey32(targetKeyHex, 'targetKeyHex');
+    const encDb = new Database(encryptedDbPath);
+    try {
+      encDb.pragma(`cipher='sqlcipher'`);
+      encDb.pragma(`key="x'${sourceKeyHex}'"`);
+      // Verify decryption succeeds before rekeying
+      encDb.prepare(`SELECT count(*) FROM sqlite_master`).get();
+      encDb.pragma(`rekey="x'${targetKeyHex}'"`);
+    } finally {
+      encDb.close();
+    }
+  }
+
+  /**
+   * Imports a legacy plaintext SQLite file (MVBK01 compatibility) into a fresh SQLCipher-encrypted target file.
    */
   static importPlaintextIntoEncryptedDb(
     tempPlainPath: string,
     targetEncryptedPath: string,
     dbKeyHex: string
   ): void {
+    assertHexKey32(dbKeyHex, 'dbKeyHex');
     fs.copyFileSync(tempPlainPath, targetEncryptedPath);
     const encDb = new Database(targetEncryptedPath);
     try {
@@ -1957,7 +2164,24 @@ export class VaultDatabase {
     }>
   ): void {
     const now = new Date().toISOString();
-    // Only refresh mappings for active local media; preserve historical mappings of missing & cloud_archived media for cloud recovery!
+    // Preserve existing cipher_sha256 when fast sync provides null and (cipher_rel_path, cipher_file_size) matches
+    const prevRows = this.db
+      .prepare(
+        `SELECT media_id, cipher_rel_path, cipher_file_size, cipher_sha256
+         FROM media_cipher_mappings
+         WHERE vault_id = ? AND cipher_sha256 IS NOT NULL`
+      )
+      .all(vaultId) as Array<{
+      media_id: string;
+      cipher_rel_path: string;
+      cipher_file_size: number;
+      cipher_sha256: string;
+    }>;
+    const prevShaMap = new Map<string, string>();
+    for (const r of prevRows) {
+      prevShaMap.set(`${r.media_id}|${r.cipher_rel_path}|${Number(r.cipher_file_size)}`, r.cipher_sha256);
+    }
+
     const delStmt = this.db.prepare(`
       DELETE FROM media_cipher_mappings
       WHERE vault_id = ?
@@ -1975,12 +2199,16 @@ export class VaultDatabase {
     const tx = this.db.transaction(() => {
       delStmt.run(vaultId, vaultId);
       for (const m of mappings) {
+        const preservedSha =
+          m.cipherSha256 ??
+          prevShaMap.get(`${m.mediaId}|${m.cipherRelPath}|${m.cipherFileSize}`) ??
+          null;
         insStmt.run(
           m.mediaId,
           vaultId,
           m.cipherRelPath,
           m.cipherFileSize,
-          m.cipherSha256,
+          preservedSha,
           m.confidence,
           m.candidateCount,
           now
@@ -2167,7 +2395,8 @@ export class VaultDatabase {
   hasIdenticalContentForSameCipherSize(
     vaultId: string,
     expectedCipherSize: number,
-    contentSha256: string | null
+    contentSha256: string | null,
+    expectedCandidateCount?: number
   ): boolean {
     if (!contentSha256) return false;
     const rows = this.db
@@ -2180,7 +2409,33 @@ export class VaultDatabase {
       )
       .all(vaultId, expectedCipherSize) as Array<{ id: string; content_sha256: string | null }>;
     if (rows.length === 0) return false;
+    // Refuse if unindexed cipher files share this exact ciphertext size
+    if (
+      typeof expectedCandidateCount === 'number' &&
+      expectedCandidateCount > 0 &&
+      rows.length !== expectedCandidateCount
+    ) {
+      return false;
+    }
     return rows.every((r) => r.content_sha256 === contentSha256);
+  }
+
+  /**
+   * Rolls back a single write-ahead offload record if unlinking the local ciphertext failed.
+   */
+  rollbackMediaOffload(vaultId: string, mediaId: string, cipherRelPath: string): void {
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE media_items SET storage_tier = 'local', offloaded_at = NULL
+           WHERE id = ? AND vault_id = ? AND lifecycle_state = 'active'`
+        )
+        .run(mediaId, vaultId);
+      this.db
+        .prepare(`DELETE FROM offloaded_ciphers WHERE vault_id = ? AND cipher_rel_path = ?`)
+        .run(vaultId, cipherRelPath);
+    });
+    tx();
   }
 
   removeFromOffloadQueue(vaultId: string, mediaIds: string[]): number {
@@ -2209,6 +2464,25 @@ export class VaultDatabase {
       .prepare(`SELECT 1 AS ok FROM offload_queue WHERE vault_id = ? AND media_id = ?`)
       .get(vaultId, mediaId) as { ok: number } | undefined;
     return Boolean(row);
+  }
+
+  replaceSystemNoiseCiphers(
+    vaultId: string,
+    entries: Array<{ cipherRelPath: string; noiseKind: 'ds_store' | 'apple_double' }>
+  ): void {
+    const now = new Date().toISOString();
+    const delStmt = this.db.prepare(`DELETE FROM system_noise_ciphers WHERE vault_id = ?`);
+    const insStmt = this.db.prepare(`
+      INSERT OR REPLACE INTO system_noise_ciphers (vault_id, cipher_rel_path, noise_kind, detected_at)
+      VALUES (?, ?, ?, ?)
+    `);
+    const tx = this.db.transaction(() => {
+      delStmt.run(vaultId);
+      for (const e of entries) {
+        insStmt.run(vaultId, e.cipherRelPath, e.noiseKind, now);
+      }
+    });
+    tx();
   }
 
   upsertSystemNoiseCiphers(
@@ -2397,37 +2671,22 @@ export class VaultDatabase {
       amber: 'orange',
       graphite: 'slate'
     };
-    const validAccentSet = new Set<AppSettings['accentColor']>([
-      'ink',
-      'blue',
-      'indigo',
-      'violet',
-      'klein',
-      'emerald',
-      'cyan',
-      'orange',
-      'pink',
-      'rose',
-      'slate',
-      'custom'
-    ]);
     const rawAccent = map.get('accentColor');
     if (rawAccent) {
       const mapped = legacyAccentMap[rawAccent] ?? (rawAccent as AppSettings['accentColor']);
-      if (validAccentSet.has(mapped)) {
+      if (VALID_ACCENT_SET.has(mapped)) {
         defaults.accentColor = mapped;
       }
     }
     const customAccentHex = map.get('customAccentHex');
-    if (customAccentHex && /^#[0-9a-fA-F]{6}$/.test(customAccentHex)) {
+    if (customAccentHex && HEX_COLOR_RE.test(customAccentHex)) {
       defaults.customAccentHex = customAccentHex;
     }
     const rawGlass = map.get('liquidGlass');
     if (rawGlass) {
       try {
         const parsed = JSON.parse(rawGlass) as Partial<AppSettings['liquidGlass']>;
-        const validPresets = new Set(['minimal', 'subtle', 'standard', 'crystal', 'custom']);
-        if (parsed.preset && validPresets.has(parsed.preset)) {
+        if (parsed.preset && VALID_GLASS_PRESET_SET.has(parsed.preset)) {
           defaults.liquidGlass.preset = parsed.preset;
         }
         if (typeof parsed.blurPx === 'number' && Number.isFinite(parsed.blurPx)) {
@@ -2485,61 +2744,42 @@ export class VaultDatabase {
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
     const current = this.getSettings();
-    const hexRe = /^#[0-9a-fA-F]{6}$/;
+    const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
     const nextColors = {
       missing:
-        patch.dotColors?.missing && hexRe.test(patch.dotColors.missing)
+        patch.dotColors?.missing && HEX_COLOR_RE.test(patch.dotColors.missing)
           ? patch.dotColors.missing
           : current.dotColors.missing,
       unbackedUp:
-        patch.dotColors?.unbackedUp && hexRe.test(patch.dotColors.unbackedUp)
+        patch.dotColors?.unbackedUp && HEX_COLOR_RE.test(patch.dotColors.unbackedUp)
           ? patch.dotColors.unbackedUp
           : current.dotColors.unbackedUp,
       inBatch:
-        patch.dotColors?.inBatch && hexRe.test(patch.dotColors.inBatch)
+        patch.dotColors?.inBatch && HEX_COLOR_RE.test(patch.dotColors.inBatch)
           ? patch.dotColors.inBatch
           : current.dotColors.inBatch,
       backedUp:
-        patch.dotColors?.backedUp && hexRe.test(patch.dotColors.backedUp)
+        patch.dotColors?.backedUp && HEX_COLOR_RE.test(patch.dotColors.backedUp)
           ? patch.dotColors.backedUp
           : current.dotColors.backedUp
     };
-    const validAccents = new Set([
-      'ink',
-      'blue',
-      'indigo',
-      'violet',
-      'klein',
-      'emerald',
-      'cyan',
-      'orange',
-      'pink',
-      'rose',
-      'slate',
-      'custom'
-    ]);
-    const validGlassPresets = new Set(['minimal', 'subtle', 'standard', 'crystal', 'custom']);
     const nextGlass: AppSettings['liquidGlass'] = {
       preset:
-        patch.liquidGlass?.preset && validGlassPresets.has(patch.liquidGlass.preset)
+        patch.liquidGlass?.preset && VALID_GLASS_PRESET_SET.has(patch.liquidGlass.preset)
           ? patch.liquidGlass.preset
           : current.liquidGlass.preset,
-      blurPx:
-        typeof patch.liquidGlass?.blurPx === 'number'
-          ? Math.min(44, Math.max(0, Math.round(patch.liquidGlass.blurPx)))
-          : current.liquidGlass.blurPx,
-      opacity:
-        typeof patch.liquidGlass?.opacity === 'number'
-          ? Math.min(100, Math.max(40, Math.round(patch.liquidGlass.opacity)))
-          : current.liquidGlass.opacity,
-      saturation:
-        typeof patch.liquidGlass?.saturation === 'number'
-          ? Math.min(240, Math.max(100, Math.round(patch.liquidGlass.saturation)))
-          : current.liquidGlass.saturation,
-      specular:
-        typeof patch.liquidGlass?.specular === 'number'
-          ? Math.min(100, Math.max(0, Math.round(patch.liquidGlass.specular)))
-          : current.liquidGlass.specular
+      blurPx: isFiniteNum(patch.liquidGlass?.blurPx)
+        ? Math.min(44, Math.max(0, Math.round(patch.liquidGlass.blurPx)))
+        : current.liquidGlass.blurPx,
+      opacity: isFiniteNum(patch.liquidGlass?.opacity)
+        ? Math.min(100, Math.max(40, Math.round(patch.liquidGlass.opacity)))
+        : current.liquidGlass.opacity,
+      saturation: isFiniteNum(patch.liquidGlass?.saturation)
+        ? Math.min(240, Math.max(100, Math.round(patch.liquidGlass.saturation)))
+        : current.liquidGlass.saturation,
+      specular: isFiniteNum(patch.liquidGlass?.specular)
+        ? Math.min(100, Math.max(0, Math.round(patch.liquidGlass.specular)))
+        : current.liquidGlass.specular
     };
     const next: AppSettings = {
       themeMode:
@@ -2547,30 +2787,26 @@ export class VaultDatabase {
           ? patch.themeMode
           : current.themeMode,
       accentColor:
-        patch.accentColor && validAccents.has(patch.accentColor)
+        patch.accentColor && VALID_ACCENT_SET.has(patch.accentColor)
           ? patch.accentColor
           : current.accentColor,
       customAccentHex:
-        patch.customAccentHex && hexRe.test(patch.customAccentHex)
+        patch.customAccentHex && HEX_COLOR_RE.test(patch.customAccentHex)
           ? patch.customAccentHex
           : current.customAccentHex,
       liquidGlass: nextGlass,
-      scanConcurrency:
-        typeof patch.scanConcurrency === 'number'
-          ? Math.min(6, Math.max(1, Math.round(patch.scanConcurrency)))
-          : current.scanConcurrency,
-      unbackedReminderDays:
-        typeof patch.unbackedReminderDays === 'number'
-          ? Math.min(365, Math.max(0, Math.round(patch.unbackedReminderDays)))
-          : current.unbackedReminderDays,
-      spotCheckSampleLimit:
-        typeof patch.spotCheckSampleLimit === 'number'
-          ? Math.min(100, Math.max(5, Math.round(patch.spotCheckSampleLimit)))
-          : current.spotCheckSampleLimit,
-      splashDurationMs:
-        typeof patch.splashDurationMs === 'number'
-          ? Math.min(3000, Math.max(0, Math.round(patch.splashDurationMs)))
-          : current.splashDurationMs,
+      scanConcurrency: isFiniteNum(patch.scanConcurrency)
+        ? Math.min(6, Math.max(1, Math.round(patch.scanConcurrency)))
+        : current.scanConcurrency,
+      unbackedReminderDays: isFiniteNum(patch.unbackedReminderDays)
+        ? Math.min(365, Math.max(0, Math.round(patch.unbackedReminderDays)))
+        : current.unbackedReminderDays,
+      spotCheckSampleLimit: isFiniteNum(patch.spotCheckSampleLimit)
+        ? Math.min(100, Math.max(5, Math.round(patch.spotCheckSampleLimit)))
+        : current.spotCheckSampleLimit,
+      splashDurationMs: isFiniteNum(patch.splashDurationMs)
+        ? Math.min(3000, Math.max(0, Math.round(patch.splashDurationMs)))
+        : current.splashDurationMs,
       dotColors: nextColors
     };
 

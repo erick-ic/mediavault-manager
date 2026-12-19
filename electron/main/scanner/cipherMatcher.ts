@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -10,11 +11,15 @@ import type {
 import { safeLog } from '../security/logger';
 import type { VaultDatabase } from '../storage/database';
 import { inspectVaultStatus } from '../vault/vaultManager';
-import { isCriticalCipherMeta } from './cipherMeta';
+import {
+  CRITICAL_META_NAMES,
+  CRYPTOMATOR_FORMAT8_MIN_FILE_BYTES,
+  isCriticalCipherMeta
+} from './cipherMeta';
 import { shouldIgnoreEntry } from './mediaProcessor';
 
 // Cryptomator Vault Format 8 (AES-GCM, default since Cryptomator 1.6+)
-const FORMAT8_HEADER_SIZE = 68; // 12B GCM nonce + 40B payload + 16B GCM tag
+const FORMAT8_HEADER_SIZE = CRYPTOMATOR_FORMAT8_MIN_FILE_BYTES; // 68B: 12B nonce + 40B payload + 16B tag
 const FORMAT8_CHUNK_OVERHEAD = 28; // 12B GCM nonce + 16B GCM tag
 
 // Legacy Cryptomator Vault Format 6/7 (AES-CTR + HMAC-SHA256)
@@ -23,14 +28,10 @@ const FORMAT7_CHUNK_OVERHEAD = 48; // 16B IV + 32B HMAC
 
 const CRYPTOMATOR_CHUNK_PAYLOAD = 32_768;
 
-const NON_MEDIA_CIPHER_NAMES = new Set([
-  'vault.cryptomator',
-  'masterkey.cryptomator',
-  'dir.c9r',
-  'dirid.c9r',
-  'name.c9s',
-  'symlink.c9r'
-]);
+// Strict mtime tolerance (5s) for associating unmapped .c9r files with .DS_Store / ._* system noise
+const SYSTEM_NOISE_MAX_MTIME_DELTA_MS = 5_000;
+
+export type CryptomatorVaultFormat = 7 | 8;
 
 export interface CipherFileCandidate {
   cipherRelPath: string;
@@ -58,10 +59,49 @@ export function expectedCryptomatorLegacyCipherSize(plainBytes: number): number 
   return FORMAT7_HEADER_SIZE + plainBytes + chunks * FORMAT7_CHUNK_OVERHEAD;
 }
 
+/**
+ * Detects whether a Cryptomator vault uses Format 8 (AES-GCM, `vault.cryptomator` JWT `format: 8`)
+ * or legacy Format 6/7 (`masterkey.cryptomator`-only or JWT `format <= 7`) once per vault.
+ */
+export function detectVaultCipherFormat(cipherRootPath: string): CryptomatorVaultFormat {
+  try {
+    const vaultCfgPath = path.join(cipherRootPath, 'vault.cryptomator');
+    if (fsSync.existsSync(vaultCfgPath)) {
+      const token = fsSync.readFileSync(vaultCfgPath, 'utf8').trim();
+      const parts = token.split('.');
+      if (parts.length >= 2) {
+        const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+        const payload = JSON.parse(payloadJson) as { format?: number };
+        if (typeof payload.format === 'number' && payload.format <= 7) {
+          return 7;
+        }
+      }
+      return 8;
+    }
+    const masterkeyPath = path.join(cipherRootPath, 'masterkey.cryptomator');
+    if (fsSync.existsSync(masterkeyPath)) {
+      const parsed = JSON.parse(fsSync.readFileSync(masterkeyPath, 'utf8')) as { version?: number };
+      if (typeof parsed.version === 'number' && parsed.version <= 7) {
+        return 7;
+      }
+    }
+  } catch {
+    // Default to Format 8 if config cannot be parsed
+  }
+  return 8;
+}
+
+function expectedSizeForFormat(plainBytes: number, format: CryptomatorVaultFormat): number {
+  return format === 7
+    ? expectedCryptomatorLegacyCipherSize(plainBytes)
+    : expectedCryptomatorCipherSize(plainBytes);
+}
+
 function isMediaCipherCandidate(relPath: string, fileSize: number): boolean {
+  if (!relPath.startsWith('d/')) return false;
   if (fileSize < FORMAT8_HEADER_SIZE) return false;
   const base = path.posix.basename(relPath);
-  if (NON_MEDIA_CIPHER_NAMES.has(base)) return false;
+  if (CRITICAL_META_NAMES.has(base)) return false;
   if (base.endsWith('.cryptomator')) return false;
   return base.endsWith('.c9r');
 }
@@ -71,8 +111,8 @@ function isRequiredVaultMeta(relPath: string): boolean {
 }
 
 /**
- * Matches active plaintext media records against cipher files using the exact
- * Cryptomator Format 8 ciphertext size formula + closest modification time tie-breaker.
+ * Matches active plaintext media records against cipher files using the vault's exact
+ * Cryptomator ciphertext size formula (determined once per vault) + closest modification time tie-breaker.
  * Never fabricates exact matches when multiple files share the exact same byte size.
  */
 export function matchAndSaveCipherMappings(
@@ -80,6 +120,8 @@ export function matchAndSaveCipherMappings(
   vaultId: string,
   cipherFiles: CipherFileCandidate[]
 ): MappingSyncResult {
+  const vault = db.getVault(vaultId);
+  const vaultFormat = vault ? detectVaultCipherFormat(vault.cipherRootPath) : 8;
   const mediaList = db.getActiveMediaForMapping(vaultId);
 
   const cipherBySize = new Map<number, CipherFileCandidate[]>();
@@ -90,15 +132,12 @@ export function matchAndSaveCipherMappings(
     cipherBySize.set(cf.fileSize, list);
   }
 
-  // Auto-select Format 8 (default) vs legacy Format 7 per media based on exact byte match
   const mediaByExpectedSize = new Map<number, Array<{ id: string; fileSize: number; mtimeMs: number }>>();
   for (const m of mediaList) {
-    const exp8 = expectedCryptomatorCipherSize(m.fileSize);
-    const exp7 = expectedCryptomatorLegacyCipherSize(m.fileSize);
-    const chosenExp = cipherBySize.has(exp8) ? exp8 : cipherBySize.has(exp7) ? exp7 : exp8;
-    const list = mediaByExpectedSize.get(chosenExp) ?? [];
+    const exp = expectedSizeForFormat(m.fileSize, vaultFormat);
+    const list = mediaByExpectedSize.get(exp) ?? [];
     list.push(m);
-    mediaByExpectedSize.set(chosenExp, list);
+    mediaByExpectedSize.set(exp, list);
   }
 
   const mappings: Array<{
@@ -136,9 +175,29 @@ export function matchAndSaveCipherMappings(
       continue;
     }
 
-    // Multiple same-size files: assign greedily by closest mtime, honestly marked as 'candidate'
-    const remaining = [...candidates];
+    // Multiple same-size files: pair sorted by mtime (optimal 1D assignment when counts match),
+    // honestly marked as 'candidate'
     const sortedMedias = [...medias].sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const sortedCandidates = [...candidates].sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    if (sortedMedias.length === sortedCandidates.length) {
+      for (let i = 0; i < sortedMedias.length; i += 1) {
+        const m = sortedMedias[i];
+        const chosen = sortedCandidates[i];
+        mappings.push({
+          mediaId: m.id,
+          cipherRelPath: chosen.cipherRelPath,
+          cipherFileSize: chosen.fileSize,
+          cipherSha256: chosen.cipherSha256,
+          confidence: 'candidate',
+          candidateCount: candidates.length
+        });
+        matchedCandidate += 1;
+      }
+      continue;
+    }
+
+    const remaining = [...sortedCandidates];
     for (const m of sortedMedias) {
       if (remaining.length === 0) {
         unmatched += 1;
@@ -169,10 +228,11 @@ export function matchAndSaveCipherMappings(
   db.replaceActiveVaultCipherMappings(vaultId, mappings);
 
   // Backfill any missing media items that lack a mapping using confirmed historical snapshots
-  backfillMissingMediaMappingsFromSnapshots(db, vaultId);
+  backfillMissingMediaMappingsFromSnapshots(db, vaultId, vaultFormat);
 
   safeLog.info('CipherMatcher', 'Updated single-file media-cipher mappings', {
     vaultId,
+    vaultFormat,
     totalActiveMedia: mediaList.length,
     matchedExact,
     matchedCandidate,
@@ -190,10 +250,13 @@ export function matchAndSaveCipherMappings(
 /**
  * Recovers historical cipher paths for locally-deleted (`missing`) media items
  * by matching their exact Cryptomator ciphertext size against confirmed historical snapshots.
+ * Caches snapshot size buckets lazily (O(snapshots + missing)) and tracks used paths
+ * so two missing files never collide onto the same cipher path.
  */
 export function backfillMissingMediaMappingsFromSnapshots(
   db: VaultDatabase,
-  vaultId: string
+  vaultId: string,
+  vaultFormat?: CryptomatorVaultFormat
 ): number {
   const missingList = db.getMissingMediaWithoutMapping(vaultId);
   if (missingList.length === 0) return 0;
@@ -201,6 +264,45 @@ export function backfillMissingMediaMappingsFromSnapshots(
   const snapshots = db.listConfirmedSnapshots(vaultId);
   if (snapshots.length === 0) return 0;
 
+  const format =
+    vaultFormat ??
+    (() => {
+      const vault = db.getVault(vaultId);
+      return vault ? detectVaultCipherFormat(vault.cipherRootPath) : 8;
+    })();
+
+  type SnapBucketEntry = {
+    cipherRelPath: string;
+    fileSize: number;
+    mtimeMs: number;
+    cipherSha256: string;
+  };
+  const snapSizeCache = new Map<string, Map<number, SnapBucketEntry[]>>();
+
+  const getSizeBuckets = (snapshotId: string): Map<number, SnapBucketEntry[]> => {
+    let bySize = snapSizeCache.get(snapshotId);
+    if (!bySize) {
+      bySize = new Map();
+      const entries = db.getSnapshotEntriesMap(snapshotId);
+      for (const e of entries.values()) {
+        if (!isMediaCipherCandidate(e.cipherRelPath, e.fileSize)) continue;
+        const list = bySize.get(e.fileSize) ?? [];
+        list.push(e);
+        bySize.set(e.fileSize, list);
+      }
+      snapSizeCache.set(snapshotId, bySize);
+    }
+    return bySize;
+  };
+
+  // Count missing items competing for the same expected ciphertext size
+  const missingCountByExpSize = new Map<number, number>();
+  for (const m of missingList) {
+    const exp = expectedSizeForFormat(m.fileSize, format);
+    missingCountByExpSize.set(exp, (missingCountByExpSize.get(exp) ?? 0) + 1);
+  }
+
+  const usedPaths = new Set<string>();
   const recovered: Array<{
     mediaId: string;
     cipherRelPath: string;
@@ -211,10 +313,9 @@ export function backfillMissingMediaMappingsFromSnapshots(
   }> = [];
 
   for (const m of missingList) {
-    const exp8 = expectedCryptomatorCipherSize(m.fileSize);
-    const exp7 = expectedCryptomatorLegacyCipherSize(m.fileSize);
+    const exp = expectedSizeForFormat(m.fileSize, format);
+    const competingMissing = missingCountByExpSize.get(exp) ?? 1;
 
-    // Prefer the batch snapshot this media was uploaded in, then fall back to newest confirmed snapshots
     const orderedSnaps = [...snapshots].sort((a, b) => {
       if (m.lastBatchId && a.batchId === m.lastBatchId) return -1;
       if (m.lastBatchId && b.batchId === m.lastBatchId) return 1;
@@ -222,34 +323,26 @@ export function backfillMissingMediaMappingsFromSnapshots(
     });
 
     for (const snap of orderedSnaps) {
-      const entries = db.getSnapshotEntriesMap(snap.snapshotId);
-      const matches: Array<{
-        cipherRelPath: string;
-        fileSize: number;
-        mtimeMs: number;
-        cipherSha256: string;
-      }> = [];
+      const buckets = getSizeBuckets(snap.snapshotId);
+      const rawMatches = buckets.get(exp);
+      if (!rawMatches || rawMatches.length === 0) continue;
 
-      for (const e of entries.values()) {
-        if (!isMediaCipherCandidate(e.cipherRelPath, e.fileSize)) continue;
-        if (e.fileSize === exp8 || e.fileSize === exp7) {
-          matches.push(e);
-        }
-      }
+      const available = rawMatches.filter((e) => !usedPaths.has(e.cipherRelPath));
+      if (available.length === 0) continue;
 
-      if (matches.length > 0) {
-        matches.sort((a, b) => Math.abs(a.mtimeMs - m.mtimeMs) - Math.abs(b.mtimeMs - m.mtimeMs));
-        const chosen = matches[0];
-        recovered.push({
-          mediaId: m.id,
-          cipherRelPath: chosen.cipherRelPath,
-          cipherFileSize: chosen.fileSize,
-          cipherSha256: chosen.cipherSha256,
-          confidence: matches.length === 1 ? 'exact' : 'candidate',
-          candidateCount: matches.length
-        });
-        break;
-      }
+      available.sort((a, b) => Math.abs(a.mtimeMs - m.mtimeMs) - Math.abs(b.mtimeMs - m.mtimeMs));
+      const chosen = available[0];
+      usedPaths.add(chosen.cipherRelPath);
+
+      recovered.push({
+        mediaId: m.id,
+        cipherRelPath: chosen.cipherRelPath,
+        cipherFileSize: chosen.fileSize,
+        cipherSha256: chosen.cipherSha256,
+        confidence: rawMatches.length === 1 && competingMissing === 1 ? 'exact' : 'candidate',
+        candidateCount: Math.max(rawMatches.length, competingMissing)
+      });
+      break;
     }
   }
 
@@ -286,8 +379,8 @@ export async function syncVaultCipherMappingsFast(
 
 /**
  * Strictly read-only detection of macOS hidden system files (.DS_Store / ._*) inside an unlocked mount,
- * matching their exact Cryptomator ciphertext sizes against unmapped `.c9r` files so future
- * integrity checks and batch scans won't falsely alarm on benign Finder cache rewrites.
+ * matching their exact Cryptomator ciphertext sizes AND tight mtime delta (<= 5s, unambiguous candidate)
+ * so real unindexed user files are never misclassified as system noise.
  */
 export async function detectAndSaveSystemNoiseCiphers(
   db: VaultDatabase,
@@ -297,10 +390,16 @@ export async function detectAndSaveSystemNoiseCiphers(
   const vault = db.getVault(vaultId);
   if (!vault || inspectVaultStatus(vault).lockState !== 'unlocked') return 0;
 
+  const vaultFormat = detectVaultCipherFormat(vault.cipherRootPath);
   const noiseFiles: Array<{ fileSize: number; mtimeMs: number; kind: 'ds_store' | 'apple_double' }> =
     [];
   await walkSystemNoisePlainFiles(vault.mountPointPath, noiseFiles);
-  if (noiseFiles.length === 0) return 0;
+
+  if (noiseFiles.length === 0) {
+    // Clear stale noise entries when the unlocked vault has no .DS_Store / ._* files
+    db.replaceSystemNoiseCiphers(vaultId, []);
+    return 0;
+  }
 
   let cipherFiles = preScannedCiphers;
   if (!cipherFiles) {
@@ -324,29 +423,19 @@ export async function detectAndSaveSystemNoiseCiphers(
   const usedPaths = new Set<string>();
 
   for (const nf of noiseFiles) {
-    const exp8 = expectedCryptomatorCipherSize(nf.fileSize);
-    const exp7 = expectedCryptomatorLegacyCipherSize(nf.fileSize);
-    const pool = (candidatesBySize.get(exp8) ?? candidatesBySize.get(exp7) ?? []).filter(
-      (c) => !usedPaths.has(c.cipherRelPath)
+    const exp = expectedSizeForFormat(nf.fileSize, vaultFormat);
+    const pool = (candidatesBySize.get(exp) ?? []).filter(
+      (c) => !usedPaths.has(c.cipherRelPath) && Math.abs(c.mtimeMs - nf.mtimeMs) <= SYSTEM_NOISE_MAX_MTIME_DELTA_MS
     );
-    if (pool.length === 0) continue;
+    // Only record unambiguous matches within tight mtime tolerance to prevent muting real files
+    if (pool.length !== 1) continue;
 
-    // Pick closest mtime candidate
-    let best = pool[0];
-    let bestDelta = Math.abs(best.mtimeMs - nf.mtimeMs);
-    for (let i = 1; i < pool.length; i++) {
-      const delta = Math.abs(pool[i].mtimeMs - nf.mtimeMs);
-      if (delta < bestDelta) {
-        bestDelta = delta;
-        best = pool[i];
-      }
-    }
-    usedPaths.add(best.cipherRelPath);
-    detected.push({ cipherRelPath: best.cipherRelPath, noiseKind: nf.kind });
+    usedPaths.add(pool[0].cipherRelPath);
+    detected.push({ cipherRelPath: pool[0].cipherRelPath, noiseKind: nf.kind });
   }
 
+  db.replaceSystemNoiseCiphers(vaultId, detected);
   if (detected.length > 0) {
-    db.upsertSystemNoiseCiphers(vaultId, detected);
     safeLog.info('CipherMatcher', 'Identified macOS system noise cipher files (.DS_Store / ._*)', {
       vaultId,
       detectedCount: detected.length
@@ -366,6 +455,7 @@ async function walkSystemNoisePlainFiles(
     return;
   }
   for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
       if (shouldIgnoreEntry(entry.name)) continue;
@@ -387,6 +477,32 @@ async function walkSystemNoisePlainFiles(
   }
 }
 
+async function collectRequiredVaultMetaPaths(
+  db: VaultDatabase,
+  vaultId: string,
+  cipherRootPath: string
+): Promise<Set<string>> {
+  const metaPathsSet = new Set<string>();
+  const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
+  if (latestSnap) {
+    const entries = db.getSnapshotEntriesMap(latestSnap.id);
+    for (const relPath of entries.keys()) {
+      if (isRequiredVaultMeta(relPath)) {
+        metaPathsSet.add(relPath);
+      }
+    }
+  } else {
+    const scanned: CipherFileCandidate[] = [];
+    await walkCipherSizes(cipherRootPath, cipherRootPath, scanned);
+    for (const f of scanned) {
+      if (isRequiredVaultMeta(f.cipherRelPath)) {
+        metaPathsSet.add(f.cipherRelPath);
+      }
+    }
+  }
+  return metaPathsSet;
+}
+
 /**
  * Builds the minimal download list for restoring a single media file from cloud storage
  * without downloading the entire multi-hundred-GB vault.
@@ -402,36 +518,15 @@ export async function buildOnDemandDownloadGuide(
     return null;
   }
 
-  // Collect all tiny vault/directory metadata files (usually a few KB total)
-  const metaPaths: string[] = [];
-  const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
-  if (latestSnap) {
-    const entries = db.getSnapshotEntriesMap(latestSnap.id);
-    for (const relPath of entries.keys()) {
-      if (isRequiredVaultMeta(relPath)) {
-        metaPaths.push(relPath);
-      }
-    }
-  } else {
-    const scanned: CipherFileCandidate[] = [];
-    await walkCipherSizes(vault.cipherRootPath, vault.cipherRootPath, scanned);
-    for (const f of scanned) {
-      if (isRequiredVaultMeta(f.cipherRelPath)) {
-        metaPaths.push(f.cipherRelPath);
-      }
-    }
-  }
+  const metaPathsSet = await collectRequiredVaultMetaPaths(db, vaultId, vault.cipherRootPath);
 
   // Also include sibling name.c9s if target is a long-filename contents.c9r
   const targetPath = item.cipherMapping.cipherRelPath;
   if (path.posix.basename(targetPath) === 'contents.c9r') {
-    const siblingName = path.posix.join(path.posix.dirname(targetPath), 'name.c9s');
-    if (!metaPaths.includes(siblingName)) {
-      metaPaths.push(siblingName);
-    }
+    metaPathsSet.add(path.posix.join(path.posix.dirname(targetPath), 'name.c9s'));
   }
 
-  metaPaths.sort();
+  const metaPaths = Array.from(metaPathsSet).sort();
 
   const lines = [
     `# 按需异地下载清单（单文件独立还原）`,
@@ -459,8 +554,6 @@ export async function buildOnDemandDownloadGuide(
 /**
  * Builds a batch on-demand download guide for multiple cloud-archived or missing media files
  * (defaults to all cloud-archived + missing items in the vault when `mediaIds` is omitted).
- * After downloading the listed `.c9r` files from Baidu Netdisk, users can drop them into
- * "本机快速恢复" (autoPlaceDownloadedCipherFiles) to verify SHA-256 and restore them locally.
  */
 export async function buildBatchOnDemandDownloadGuide(
   db: VaultDatabase,
@@ -475,24 +568,7 @@ export async function buildBatchOnDemandDownloadGuide(
       ? Array.from(new Set(mediaIds))
       : db.listCloudOrMissingMediaIds(vaultId);
 
-  const metaPathsSet = new Set<string>();
-  const latestSnap = db.getLatestConfirmedSnapshot(vaultId);
-  if (latestSnap) {
-    const entries = db.getSnapshotEntriesMap(latestSnap.id);
-    for (const relPath of entries.keys()) {
-      if (isRequiredVaultMeta(relPath)) {
-        metaPathsSet.add(relPath);
-      }
-    }
-  } else {
-    const scanned: CipherFileCandidate[] = [];
-    await walkCipherSizes(vault.cipherRootPath, vault.cipherRootPath, scanned);
-    for (const f of scanned) {
-      if (isRequiredVaultMeta(f.cipherRelPath)) {
-        metaPathsSet.add(f.cipherRelPath);
-      }
-    }
-  }
+  const metaPathsSet = await collectRequiredVaultMetaPaths(db, vaultId, vault.cipherRootPath);
 
   const items: BatchDownloadGuideItem[] = [];
   let unresolvableCount = 0;
@@ -569,6 +645,7 @@ async function walkCipherSizes(
   }
   for (const entry of entries) {
     if (shouldIgnoreEntry(entry.name)) continue;
+    if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
       await walkCipherSizes(rootDir, fullPath, out);

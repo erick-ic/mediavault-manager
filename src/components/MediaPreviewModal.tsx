@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import type { MediaItem } from '@shared/types';
 import { formatBytes, formatDateTime, formatDuration } from '../utils/format';
-import { useEscClose } from '../utils/escManager';
+import { ESC_PRIORITY, hasActiveEscRetainLayer, useEscClose } from '../utils/escManager';
 
 interface MediaPreviewModalProps {
   item: MediaItem;
@@ -41,6 +41,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   onOpenDownloadGuide
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const [videoCodecUnsupported, setVideoCodecUnsupported] = useState(false);
   const [photoLoadFailed, setPhotoLoadFailed] = useState(false);
   const [thumbBroken, setThumbBroken] = useState(false);
@@ -81,14 +82,16 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     dragStartRef.current = null;
   };
 
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+
   const adjustZoom = (delta: number) => {
-    setZoom((prev) => {
-      const next = clampZoom(prev + delta);
-      if (next <= 1) {
-        setPan({ x: 0, y: 0 });
-      }
-      return next;
-    });
+    const next = clampZoom(zoomRef.current + delta);
+    zoomRef.current = next;
+    setZoom(next);
+    if (next <= 1) {
+      setPan({ x: 0, y: 0 });
+    }
   };
 
   useEffect(() => {
@@ -98,13 +101,14 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     resetZoom();
   }, [item.id]);
 
-  useEscClose(true, onClose);
+  useEscClose(true, onClose, false, ESC_PRIORITY.PREVIEW);
 
   const navRef = useRef({ hasPrev, hasNext, onPrev, onNext, isPhoto: item.mediaType === 'photo' });
   navRef.current = { hasPrev, hasNext, onPrev, onNext, isPhoto: item.mediaType === 'photo' };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (hasActiveEscRetainLayer()) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       if (e.key === 'ArrowLeft' && navRef.current.hasPrev) {
@@ -160,8 +164,35 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const isCloudArchived = item.lifecycleState === 'active' && item.storageTier === 'cloud_archived';
   const isUnavailable = isMissing || isDeleted || isCloudArchived || photoLoadFailed;
 
+  const photoWheelActive = !isUnavailable && item.mediaType === 'photo';
+  const photoWheelActiveRef = useRef(photoWheelActive);
+  photoWheelActiveRef.current = photoWheelActive;
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!photoWheelActiveRef.current) return;
+      e.preventDefault();
+      const factor = e.ctrlKey ? -e.deltaY * 0.012 : -e.deltaY * 0.0025;
+      const next = clampZoom(zoomRef.current + factor);
+      zoomRef.current = next;
+      setZoom(next);
+      if (next <= 1) {
+        setPan({ x: 0, y: 0 });
+      }
+    };
+    stage.addEventListener('wheel', handleWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', handleWheel);
+  }, []);
+
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-slate-950/92 text-white backdrop-blur-xl">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={item.fileName}
+      className="fixed inset-0 z-50 flex flex-col bg-slate-950/92 text-white backdrop-blur-xl"
+    >
       {/* Top Bar: pl-24 clears macOS traffic lights cleanly */}
       <div className="titlebar-drag flex min-h-14 items-center justify-between gap-4 border-b border-white/10 bg-black/30 pl-24 pr-5 py-2.5">
         <div className="min-w-0">
@@ -252,6 +283,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
       {/* Main Preview Stage */}
       <div
+        ref={stageRef}
         className={`relative flex flex-1 items-center justify-center overflow-hidden ${
           !isUnavailable && item.mediaType === 'video' && !videoCodecUnsupported ? 'p-0' : 'p-8'
         }`}
@@ -262,16 +294,6 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
         }}
         onClick={(e) => {
           if (e.target === e.currentTarget && zoom <= 1) onClose();
-        }}
-        onWheel={(e) => {
-          if (isUnavailable || item.mediaType !== 'photo') return;
-          e.preventDefault();
-          const factor = e.ctrlKey ? -e.deltaY * 0.012 : -e.deltaY * 0.0025;
-          setZoom((prev) => {
-            const next = clampZoom(prev + factor);
-            if (next <= 1) setPan({ x: 0, y: 0 });
-            return next;
-          });
         }}
         onPointerMove={(e) => {
           if (!isDragging || !dragStartRef.current) return;
@@ -391,7 +413,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               <button
                 type="button"
                 onClick={() => void window.mediaVault.openMediaWithSystemPlayer(item.vaultId, item.id)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-white px-4 text-[12.5px] font-medium text-slate-900 transition-colors hover:bg-white/90"
+                className="keep-light-cta inline-flex h-9 items-center gap-1.5 rounded-xl bg-white px-4 text-[12.5px] font-medium text-slate-900 transition-colors hover:bg-white/90"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 用系统默认应用打开

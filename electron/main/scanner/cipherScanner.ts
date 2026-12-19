@@ -9,10 +9,12 @@ import type {
 } from '../../../shared/types';
 import { sha256File } from '../security/crypto';
 import { safeLog } from '../security/logger';
+import { normalizePathForCompare, resolveContainedRealPathSync } from '../security/pathGuard';
 import type { VaultDatabase } from '../storage/database';
 import { inspectVaultStatus } from '../vault/vaultManager';
 import { matchAndSaveCipherMappings } from './cipherMatcher';
 import { isCriticalCipherMeta } from './cipherMeta';
+import { runWithConcurrency, withVaultLock } from './concurrency';
 import { shouldIgnoreEntry } from './mediaProcessor';
 
 interface ScannedCipherFile {
@@ -28,51 +30,46 @@ export async function generateCipherChangeBatch(
   vaultId: string,
   options?: { allowUnlocked?: boolean; concurrency?: number }
 ): Promise<CreateChangeBatchResult> {
-  const vault = db.getVault(vaultId);
-  if (!vault) {
-    throw new Error('保险库不存在');
-  }
+  return withVaultLock(vaultId, async () => {
+    const vault = db.getVault(vaultId);
+    if (!vault) {
+      throw new Error('保险库不存在');
+    }
 
-  const status = inspectVaultStatus(vault);
-  if (!status.cipherRootExists) {
-    throw new Error('找不到底层加密仓库目录，请检查保险库路径配置');
-  }
+    const status = inspectVaultStatus(vault);
+    if (!status.cipherRootExists) {
+      throw new Error('找不到底层加密仓库目录，请检查保险库路径配置');
+    }
 
-  // Quiescent gate: enforce locked state by default so cipher files are consistent
-  if (status.lockState === 'unlocked' && !options?.allowUnlocked) {
-    return {
-      batch: null,
-      noChanges: false,
-      blockedBecauseUnlocked: true,
-      message: '保险库当前处于解锁状态。为避免写入未落盘导致密文不一致，建议先在 Cryptomator 中锁定保险库后再生成加密变更批次。'
-    };
-  }
+    // Quiescent gate: enforce locked state by default so cipher files are consistent
+    if (status.lockState === 'unlocked' && !options?.allowUnlocked) {
+      return {
+        batch: null,
+        noChanges: false,
+        blockedBecauseUnlocked: true,
+        message:
+          '保险库当前处于解锁状态。为避免写入未落盘导致密文不一致，建议先在 Cryptomator 中锁定保险库后再生成加密变更批次。'
+      };
+    }
 
-  const discovered: ScannedCipherFile[] = [];
-  const folderCounter = { total: 0, insideD: 0 };
-  await walkCipherDir(vault.cipherRootPath, vault.cipherRootPath, discovered, folderCounter);
+    const discovered: ScannedCipherFile[] = [];
+    const folderCounter = { total: 0, insideD: 0 };
+    await walkCipherDir(vault.cipherRootPath, vault.cipherRootPath, discovered, folderCounter);
 
-  const baseSnap = db.getLatestConfirmedSnapshot(vaultId);
-  const baseMap = baseSnap ? db.getSnapshotEntriesMap(baseSnap.id) : new Map();
+    const baseSnap = db.getLatestConfirmedSnapshot(vaultId);
+    const baseMap = baseSnap ? db.getSnapshotEntriesMap(baseSnap.id) : new Map();
 
-  // Compute hashes with bounded concurrency; reuse baseline SHA-256 when (size, mtime) unchanged
-  const concurrency = options?.concurrency ?? 4;
-  const entries: Array<{
-    cipherRelPath: string;
-    fileSize: number;
-    mtimeMs: number;
-    cipherSha256: string;
-    isCriticalMeta: boolean;
-  }> = new Array(discovered.length);
+    // Compute hashes with bounded concurrency; reuse baseline SHA-256 when (size, mtime) unchanged
+    const concurrency = options?.concurrency ?? 4;
+    const entries: Array<{
+      cipherRelPath: string;
+      fileSize: number;
+      mtimeMs: number;
+      cipherSha256: string;
+      isCriticalMeta: boolean;
+    }> = new Array(discovered.length);
 
-  let cursor = 0;
-  const worker = async () => {
-    while (true) {
-      const idx = cursor;
-      cursor += 1;
-      if (idx >= discovered.length) break;
-
-      const file = discovered[idx];
+    await runWithConcurrency(discovered, concurrency, async (file, idx) => {
       const baseEntry = baseMap.get(file.cipherRelPath);
       let cipherSha256: string;
 
@@ -93,187 +90,206 @@ export async function generateCipherChangeBatch(
         cipherSha256,
         isCriticalMeta: file.isCriticalMeta
       };
+    });
+
+    // Re-verify quiescent locked state after potentially long hashing pass
+    if (!options?.allowUnlocked && inspectVaultStatus(vault).lockState === 'unlocked') {
+      return {
+        batch: null,
+        noChanges: false,
+        blockedBecauseUnlocked: true,
+        message:
+          '检测到保险库在扫描密文期间被解锁，已中止生成变更批次以避免记录不一致的密文快照。请重新锁定后再试。'
+      };
     }
-  };
 
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, Math.max(1, discovered.length)) }, () => worker())
-  );
+    // Compute cipher diffs relative to last confirmed baseline.
+    const offloadedMap = db.getOffloadedCiphersMap(vaultId);
+    const restoredFromOffload: string[] = [];
 
-  // Compute cipher diffs relative to last confirmed baseline.
-  // Intentionally cloud-archived (.c9r in offloaded_ciphers) files are NOT treated as deleted:
-  // their baseline entries are carried forward into the new cloud snapshot so cloud truth stays intact.
-  const offloadedMap = db.getOffloadedCiphersMap(vaultId);
-  const restoredFromOffload: string[] = [];
+    const diffs: Array<{
+      cipherRelPath: string;
+      diffType: CipherDiffType;
+      fileSize: number;
+      cipherSha256: string | null;
+      isCriticalMeta: boolean;
+    }> = [];
 
-  const diffs: Array<{
-    cipherRelPath: string;
-    diffType: CipherDiffType;
-    fileSize: number;
-    cipherSha256: string | null;
-    isCriticalMeta: boolean;
-  }> = [];
-
-  const currentPathSet = new Set<string>();
-  for (const e of entries) {
-    currentPathSet.add(e.cipherRelPath);
-    if (offloadedMap.has(e.cipherRelPath)) {
-      restoredFromOffload.push(e.cipherRelPath);
-    }
-    const prev = baseMap.get(e.cipherRelPath);
-    if (!prev) {
-      diffs.push({
-        cipherRelPath: e.cipherRelPath,
-        diffType: 'added',
-        fileSize: e.fileSize,
-        cipherSha256: e.cipherSha256,
-        isCriticalMeta: e.isCriticalMeta
-      });
-    } else if (prev.cipherSha256 !== e.cipherSha256 || prev.fileSize !== e.fileSize) {
-      diffs.push({
-        cipherRelPath: e.cipherRelPath,
-        diffType: 'modified',
-        fileSize: e.fileSize,
-        cipherSha256: e.cipherSha256,
-        isCriticalMeta: e.isCriticalMeta
-      });
-    }
-  }
-
-  if (restoredFromOffload.length > 0) {
-    db.restoreOffloadedByCipherPaths(vaultId, restoredFromOffload);
-  }
-
-  // Carry forward offloaded entries into the snapshot entries list while emitting real deletes
-  const snapshotEntries = [...entries];
-  for (const [relPath, prev] of baseMap.entries()) {
-    if (shouldIgnoreEntry(path.posix.basename(relPath))) {
-      continue;
-    }
-    if (!currentPathSet.has(relPath)) {
-      if (offloadedMap.has(relPath)) {
-        snapshotEntries.push({
-          cipherRelPath: relPath,
-          fileSize: prev.fileSize,
-          mtimeMs: prev.mtimeMs,
-          cipherSha256: prev.cipherSha256,
-          isCriticalMeta: prev.isCriticalMeta
-        });
-      } else {
+    const currentPathSet = new Set<string>();
+    for (const e of entries) {
+      currentPathSet.add(e.cipherRelPath);
+      const offEntry = offloadedMap.get(e.cipherRelPath);
+      if (offEntry) {
+        // Only treat an offloaded ciphertext as restored when its size & SHA-256 match the authoritative offloaded record
+        const sizeOk = e.fileSize === offEntry.fileSize;
+        const shaOk = !offEntry.cipherSha256 || e.cipherSha256 === offEntry.cipherSha256;
+        if (sizeOk && shaOk) {
+          restoredFromOffload.push(e.cipherRelPath);
+        } else {
+          throw new Error(
+            `安全拦截：已云端归档的密文 ${e.cipherRelPath} 在本地出现同名文件，但其大小或 SHA-256 与云端归档记录不一致，可能是损坏或不完整的下载文件。请先移除该异常文件后再扫描。`
+          );
+        }
+      }
+      const prev = baseMap.get(e.cipherRelPath);
+      if (!prev) {
         diffs.push({
-          cipherRelPath: relPath,
-          diffType: 'deleted',
-          fileSize: prev.fileSize,
-          cipherSha256: prev.cipherSha256,
-          isCriticalMeta: prev.isCriticalMeta
+          cipherRelPath: e.cipherRelPath,
+          diffType: 'added',
+          fileSize: e.fileSize,
+          cipherSha256: e.cipherSha256,
+          isCriticalMeta: e.isCriticalMeta
+        });
+      } else if (prev.cipherSha256 !== e.cipherSha256 || prev.fileSize !== e.fileSize) {
+        diffs.push({
+          cipherRelPath: e.cipherRelPath,
+          diffType: 'modified',
+          fileSize: e.fileSize,
+          cipherSha256: e.cipherSha256,
+          isCriticalMeta: e.isCriticalMeta
         });
       }
     }
-  }
 
-  // Automatically refresh single-file media <-> cipher mappings using exact Cryptomator size formula
-  matchAndSaveCipherMappings(
-    db,
-    vaultId,
-    entries.map((e) => ({
-      cipherRelPath: e.cipherRelPath,
-      fileSize: e.fileSize,
-      mtimeMs: e.mtimeMs,
-      cipherSha256: e.cipherSha256
-    }))
-  );
-
-  // Prevent creating duplicate/overlapping pending batches while an unconfirmed batch already exists
-  const existingPending = db
-    .listChangeBatches(vaultId)
-    .find((b) => b.status === 'pending_upload');
-  if (existingPending) {
-    const pendingMap = db.getSnapshotEntriesMap(existingPending.targetSnapshotId);
-    let identicalToPending = pendingMap.size === snapshotEntries.length;
-    if (identicalToPending) {
-      for (const e of snapshotEntries) {
-        const p = pendingMap.get(e.cipherRelPath);
-        if (!p || p.fileSize !== e.fileSize || p.cipherSha256 !== e.cipherSha256) {
-          identicalToPending = false;
-          break;
+    // Carry forward offloaded entries into the snapshot entries list while emitting real deletes
+    const snapshotEntries = [...entries];
+    for (const [relPath, prev] of baseMap.entries()) {
+      if (shouldIgnoreEntry(path.posix.basename(relPath))) {
+        continue;
+      }
+      if (!currentPathSet.has(relPath)) {
+        if (offloadedMap.has(relPath)) {
+          snapshotEntries.push({
+            cipherRelPath: relPath,
+            fileSize: prev.fileSize,
+            mtimeMs: prev.mtimeMs,
+            cipherSha256: prev.cipherSha256,
+            isCriticalMeta: prev.isCriticalMeta
+          });
+        } else {
+          diffs.push({
+            cipherRelPath: relPath,
+            diffType: 'deleted',
+            fileSize: prev.fileSize,
+            cipherSha256: prev.cipherSha256,
+            isCriticalMeta: prev.isCriticalMeta
+          });
         }
       }
     }
 
-    if (identicalToPending) {
+    // Check pending batch gate BEFORE mutating offloaded_ciphers or media_cipher_mappings
+    const existingPending = db
+      .listChangeBatches(vaultId)
+      .find((b) => b.status === 'pending_upload');
+    if (existingPending) {
+      const pendingMap = db.getSnapshotEntriesMap(existingPending.targetSnapshotId);
+      let identicalToPending = pendingMap.size === snapshotEntries.length;
+      if (identicalToPending) {
+        for (const e of snapshotEntries) {
+          const p = pendingMap.get(e.cipherRelPath);
+          if (!p || p.fileSize !== e.fileSize || p.cipherSha256 !== e.cipherSha256) {
+            identicalToPending = false;
+            break;
+          }
+        }
+      }
+
+      if (identicalToPending) {
+        return {
+          batch: null,
+          noChanges: true,
+          blockedBecausePending: true,
+          existingPendingBatchId: existingPending.id,
+          message: `已存在待上传批次 #${existingPending.batchNumber}，本地密文较该批次无任何新增变化，无需重复生成。`
+        };
+      }
+
       return {
         batch: null,
-        noChanges: true,
+        noChanges: false,
         blockedBecausePending: true,
         existingPendingBatchId: existingPending.id,
-        message: `已存在待上传批次 #${existingPending.batchNumber}，本地密文较该批次无任何新增变化，无需重复生成。`
+        message: `当前已存在待上传批次 #${existingPending.batchNumber}，且本地密文又有新变动。为避免重复批次导致明文关联遗漏，请先确认上传或作废批次 #${existingPending.batchNumber} 后再重新扫描。`
       };
     }
 
-    return {
-      batch: null,
-      noChanges: false,
-      blockedBecausePending: true,
-      existingPendingBatchId: existingPending.id,
-      message: `当前已存在待上传批次 #${existingPending.batchNumber}，且本地密文又有新变动。为避免重复批次导致明文关联遗漏，请先确认上传或作废批次 #${existingPending.batchNumber} 后再重新扫描。`
-    };
-  }
+    if (restoredFromOffload.length > 0) {
+      db.restoreOffloadedByCipherPaths(vaultId, restoredFromOffload);
+    }
 
-  const unbackedMediaIds = db.getUnbackedActiveMediaIds(vaultId);
-  const noiseCipherSet = db.getSystemNoiseCipherSet(vaultId);
+    // Refresh single-file media <-> cipher mappings with verified SHA-256s
+    matchAndSaveCipherMappings(
+      db,
+      vaultId,
+      entries.map((e) => ({
+        cipherRelPath: e.cipherRelPath,
+        fileSize: e.fileSize,
+        mtimeMs: e.mtimeMs,
+        cipherSha256: e.cipherSha256
+      }))
+    );
 
-  if (
-    diffs.length > 0 &&
-    unbackedMediaIds.length === 0 &&
-    diffs.every((d) => !d.isCriticalMeta && noiseCipherSet.has(d.cipherRelPath))
-  ) {
-    return {
-      batch: null,
-      noChanges: true,
-      message: `仅检测到 ${diffs.length} 个 macOS 系统缓存文件（如 .DS_Store）发生变动，无实际媒体或关键目录骨架变化，已自动忽略，无需创建上传批次。`
-    };
-  }
+    const unbackedMediaIds = db.getUnbackedActiveMediaIds(vaultId);
+    const noiseCipherSet = db.getSystemNoiseCipherSet(vaultId);
 
-  if (diffs.length === 0) {
-    if (baseSnap && unbackedMediaIds.length > 0) {
-      const reconciled = db.reconcileUnbackedMediaToLatestConfirmedBatch(vaultId);
+    if (
+      diffs.length > 0 &&
+      unbackedMediaIds.length === 0 &&
+      diffs.every((d) => !d.isCriticalMeta && noiseCipherSet.has(d.cipherRelPath))
+    ) {
       return {
         batch: null,
         noChanges: true,
-        message: `底层密文目录与上次已确认基线完全一致（无新增/修改/删除），已自动校准 ${reconciled} 项媒体的已上传状态，无需创建新批次。`
+        message: `仅检测到 ${diffs.length} 个 macOS 系统缓存文件（如 .DS_Store）发生变动，无实际媒体或关键目录骨架变化，已自动忽略，无需创建上传批次。`
       };
     }
+
+    if (diffs.length === 0) {
+      if (baseSnap && unbackedMediaIds.length > 0) {
+        const reconciled = db.reconcileUnbackedMediaToLatestConfirmedBatch(vaultId);
+        return {
+          batch: null,
+          noChanges: true,
+          message: `底层密文目录与上次已确认基线完全一致（无新增/修改/删除），已自动校准 ${reconciled} 项媒体的已上传状态，无需创建新批次。`
+        };
+      }
+      return {
+        batch: null,
+        noChanges: true,
+        message: '底层密文目录与上次已确认基线完全一致（无任何密文变动），无需创建新批次。'
+      };
+    }
+
+    // Only link unbacked media items into the batch when the batch actually uploads new/modified files
+    const hasUploadDiffs = diffs.some((d) => d.diffType === 'added' || d.diffType === 'modified');
+    const linkedMediaIds = hasUploadDiffs ? unbackedMediaIds : [];
+
+    const batch = db.createCipherChangeBatch({
+      vaultId,
+      baseSnapshotId: baseSnap?.id ?? null,
+      entries: snapshotEntries,
+      diffs,
+      linkedMediaIds,
+      totalFolders: folderCounter.total,
+      dFolders: folderCounter.insideD
+    });
+
+    safeLog.info('CipherScanner', 'Generated cipher change batch', {
+      vaultId,
+      batchNumber: batch.batchNumber,
+      added: batch.cipherAddedCount,
+      modified: batch.cipherModifiedCount,
+      deleted: batch.cipherDeletedCount,
+      linkedPlainCount: batch.plainCount
+    });
+
     return {
-      batch: null,
-      noChanges: true,
-      message: '底层密文目录与上次已确认基线完全一致（无任何密文变动），无需创建新批次。'
+      batch,
+      noChanges: false,
+      message: `已生成批次 #${batch.batchNumber}：密文新增 ${batch.cipherAddedCount}、修改 ${batch.cipherModifiedCount}、删除 ${batch.cipherDeletedCount}，关联明文媒体 ${batch.plainCount} 项。`
     };
-  }
-
-  const batch = db.createCipherChangeBatch({
-    vaultId,
-    baseSnapshotId: baseSnap?.id ?? null,
-    entries: snapshotEntries,
-    diffs,
-    linkedMediaIds: unbackedMediaIds,
-    totalFolders: folderCounter.total,
-    dFolders: folderCounter.insideD
   });
-
-  safeLog.info('CipherScanner', 'Generated cipher change batch', {
-    vaultId,
-    batchNumber: batch.batchNumber,
-    added: batch.cipherAddedCount,
-    modified: batch.cipherModifiedCount,
-    deleted: batch.cipherDeletedCount,
-    linkedPlainCount: batch.plainCount
-  });
-
-  return {
-    batch,
-    noChanges: false,
-    message: `已生成批次 #${batch.batchNumber}：密文新增 ${batch.cipherAddedCount}、修改 ${batch.cipherModifiedCount}、删除 ${batch.cipherDeletedCount}，关联明文媒体 ${batch.plainCount} 项。`
-  };
 }
 
 /**
@@ -331,8 +347,7 @@ async function allocateUniqueDir(parentDir: string, baseName: string): Promise<s
 /**
  * Stages all added and modified ciphertext files from a batch into a pure-ciphertext
  * directory tree under baseDir (e.g. ~/Downloads), preserving exact Cryptomator relative paths.
- * Uses APFS copy-on-write clones (0 extra space, isolated inode) when on the same APFS volume,
- * and falls back to normal file copy across volumes.
+ * Verifies vault lock state, source file sizes against the batch snapshot, and critical metadata presence.
  */
 export async function stageBatchUploadDirectory(
   db: VaultDatabase,
@@ -348,6 +363,11 @@ export async function stageBatchUploadDirectory(
   const vault = db.getVault(detail.batch.vaultId);
   if (!vault) {
     throw new Error('未找到对应的保险库配置');
+  }
+
+  const status = inspectVaultStatus(vault);
+  if (status.lockState === 'unlocked') {
+    throw new Error('安全限制：打包增量上传目录前请先在 Cryptomator 中锁定保险库，防止密文在复制中途发生变动');
   }
 
   const uploadDiffs = detail.cipherDiffs.filter(
@@ -371,8 +391,6 @@ export async function stageBatchUploadDirectory(
     throw new Error('找不到底层加密仓库目录，请检查保险库路径配置');
   }
 
-  // Because Baidu Netdisk does not support overwrite and auto-renames colliding files to "(1)",
-  // separate modified files into a clearly labelled subfolder whenever any modified file exists.
   const splitByDiffType = hasModified;
   const addedDirName = splitByDiffType && hasAdded ? '1-直接上传-新增密文' : null;
   const modifiedDirName = splitByDiffType
@@ -394,18 +412,16 @@ export async function stageBatchUploadDirectory(
   let modifiedStagedCount = 0;
   let missingCount = 0;
   let totalBytes = 0;
+  const missingCriticalMeta: string[] = [];
 
-  let cursor = 0;
   const concurrency = Math.min(8, Math.max(1, uploadDiffs.length));
 
-  const worker = async () => {
-    while (true) {
-      const idx = cursor;
-      cursor += 1;
-      if (idx >= uploadDiffs.length) break;
-
-      const diff = uploadDiffs[idx];
-      const src = path.resolve(cipherRoot, diff.cipherRelPath);
+  try {
+    await runWithConcurrency(uploadDiffs, concurrency, async (diff) => {
+      const src = resolveContainedRealPathSync(cipherRoot, diff.cipherRelPath, {
+        requireExists: true,
+        rejectSymlink: true
+      });
       const bucketDir =
         diff.diffType === 'modified'
           ? modifiedDirName
@@ -415,13 +431,13 @@ export async function stageBatchUploadDirectory(
             ? path.join(resolvedStaging, addedDirName)
             : resolvedStaging;
       const dest = path.resolve(bucketDir, diff.cipherRelPath);
+      const cmpBucket = normalizePathForCompare(bucketDir);
+      const cmpDest = normalizePathForCompare(dest);
 
-      if (
-        (!src.startsWith(cipherRoot + path.sep) && src !== cipherRoot) ||
-        (!dest.startsWith(resolvedStaging + path.sep) && dest !== resolvedStaging)
-      ) {
+      if (!src || !cmpDest.startsWith(cmpBucket + path.sep)) {
         missingCount += 1;
-        continue;
+        if (diff.isCriticalMeta) missingCriticalMeta.push(diff.cipherRelPath);
+        return;
       }
 
       let srcStat;
@@ -429,11 +445,19 @@ export async function stageBatchUploadDirectory(
         srcStat = await fs.stat(src);
         if (!srcStat.isFile()) {
           missingCount += 1;
-          continue;
+          if (diff.isCriticalMeta) missingCriticalMeta.push(diff.cipherRelPath);
+          return;
         }
       } catch {
         missingCount += 1;
-        continue;
+        if (diff.isCriticalMeta) missingCriticalMeta.push(diff.cipherRelPath);
+        return;
+      }
+
+      if (srcStat.size !== diff.fileSize) {
+        throw new Error(
+          `安全拦截：本地密文 ${diff.cipherRelPath} 的大小（${srcStat.size} B）与批次记录（${diff.fileSize} B）不一致，说明保险库在建批后发生了变动。请先作废旧批次后重新扫描生成。`
+        );
       }
 
       await fs.mkdir(path.dirname(dest), { recursive: true });
@@ -464,11 +488,13 @@ export async function stageBatchUploadDirectory(
         addedStagedCount += 1;
       }
       totalBytes += srcStat.size;
-    }
-  };
+    });
 
-  try {
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (missingCriticalMeta.length > 0) {
+      throw new Error(
+        `安全拦截：本批次包含的 ${missingCriticalMeta.length} 个关键元数据文件在本地缺失（如 ${missingCriticalMeta[0]}），打包结果将不完整，已中止导出。`
+      );
+    }
   } catch (err) {
     await fs.rm(resolvedStaging, { recursive: true, force: true }).catch(() => {});
     throw err;
@@ -520,12 +546,16 @@ async function walkCipherDir(
   let entries;
   try {
     entries = await fs.readdir(currentDir, { withFileTypes: true });
-  } catch {
-    return;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code ?? 'IO_ERROR';
+    // Never swallow directory read errors during cipher batch scanning:
+    // treating an unreadable subtree as empty would emit false `deleted` diffs!
+    throw new Error(`底层加密目录读取失败（${code}），已中止扫描以防误判删除`);
   }
 
   for (const entry of entries) {
     if (shouldIgnoreEntry(entry.name)) continue;
+    if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
       folderCounter.total += 1;
@@ -545,8 +575,9 @@ async function walkCipherDir(
           mtimeMs: Math.floor(stat.mtimeMs),
           isCriticalMeta: isCriticalCipherMeta(relPath)
         });
-      } catch {
-        // Ignore transient unreadable file
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code ?? 'IO_ERROR';
+        throw new Error(`密文文件读取失败（${code}），已中止扫描以确保快照完整`);
       }
     }
   }

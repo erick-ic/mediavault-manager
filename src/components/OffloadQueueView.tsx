@@ -60,16 +60,22 @@ export const OffloadQueueView: React.FC<OffloadQueueViewProps> = ({
   const [revealNotice, setRevealNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastResult, setLastResult] = useState<OffloadExecuteResult | null>(null);
+  const loadSeqRef = React.useRef(0);
 
   const loadQueue = useCallback(async () => {
+    const reqId = ++loadSeqRef.current;
     setError(null);
     try {
       const res = await window.mediaVault.getOffloadQueueDetail(vault.id);
+      if (loadSeqRef.current !== reqId) return;
       setDetail(res);
     } catch (err) {
+      if (loadSeqRef.current !== reqId) return;
       setError(err instanceof Error ? err.message : '加载归档队列失败');
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [vault.id]);
 
@@ -572,6 +578,7 @@ export const OffloadQueueView: React.FC<OffloadQueueViewProps> = ({
                       src={`mv-thumb://${item.mediaId}${isLocked ? `?r=${revealNonce}` : ''}`}
                       alt={item.fileName ?? ''}
                       loading="lazy"
+                      decoding="async"
                       className="h-full w-full object-cover"
                     />
                   ) : detail.plainHiddenBecauseLocked ? (

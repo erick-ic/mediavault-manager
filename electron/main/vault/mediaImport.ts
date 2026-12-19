@@ -2,10 +2,16 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import type { ImportMediaResult } from '../../../shared/types';
+import type { ImportMediaResult, VaultImportDirInfo } from '../../../shared/types';
 import { sha256File } from '../security/crypto';
 import { safeLog } from '../security/logger';
+import {
+  isPathInsideOrEqualRealSync,
+  isPathOverlapRealSync,
+  normalizePathForCompare
+} from '../security/pathGuard';
 import type { VaultDatabase } from '../storage/database';
+import { runWithConcurrency } from '../scanner/concurrency';
 import { shouldIgnoreEntry } from '../scanner/mediaProcessor';
 import { inspectVaultStatus } from './vaultManager';
 
@@ -15,12 +21,6 @@ interface ImportFileTask {
   fileSize: number;
   atime: Date;
   mtime: Date;
-}
-
-function isPathInsideOrEqual(candidate: string, root: string): boolean {
-  const c = path.resolve(candidate);
-  const r = path.resolve(root);
-  return c === r || c.startsWith(r + path.sep);
 }
 
 function sanitizeSubDir(subDir?: string): string {
@@ -36,27 +36,67 @@ function sanitizeSubDir(subDir?: string): string {
   return parts.join('/');
 }
 
+/**
+ * Reserves a unique destination path safely across concurrent import workers:
+ * - Caches `srcPath` SHA-256 at most once across collision retries
+ * - Distinguishes `ENOENT` from `sha256File` errors (never silently overwrites existing files!)
+ * - Uses `reservedPaths` to prevent concurrent workers from claiming the same target path
+ */
 async function allocateUniqueDestPath(
   destPath: string,
   srcPath: string,
-  srcSize: number
+  srcSize: number,
+  reservedPaths: Set<string>
 ): Promise<{ action: 'copy'; finalPath: string; renamed: boolean } | { action: 'skip_duplicate' }> {
-  let existingStat;
-  try {
-    existingStat = await fs.stat(destPath);
-  } catch {
-    return { action: 'copy', finalPath: destPath, renamed: false };
-  }
-
-  if (existingStat.isFile() && existingStat.size === srcSize) {
-    try {
-      const [srcHash, destHash] = await Promise.all([sha256File(srcPath), sha256File(destPath)]);
-      if (srcHash === destHash) {
-        return { action: 'skip_duplicate' };
-      }
-    } catch {
-      // Fall through to rename if hash check fails
+  let cachedSrcHash: string | null = null;
+  const getSrcHash = async (): Promise<string> => {
+    if (!cachedSrcHash) {
+      cachedSrcHash = await sha256File(srcPath);
     }
+    return cachedSrcHash;
+  };
+
+  const tryClaimCandidate = async (
+    candidate: string,
+    renamed: boolean
+  ): Promise<
+    { status: 'claimed'; finalPath: string; renamed: boolean } | { status: 'duplicate' } | { status: 'occupied' }
+  > => {
+    const cmpKey = normalizePathForCompare(candidate);
+    if (reservedPaths.has(cmpKey)) {
+      return { status: 'occupied' };
+    }
+
+    let existingStat;
+    try {
+      existingStat = await fs.stat(candidate);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        reservedPaths.add(cmpKey);
+        return { status: 'claimed', finalPath: candidate, renamed };
+      }
+      throw err;
+    }
+
+    if (existingStat.isFile() && existingStat.size === srcSize) {
+      try {
+        const [srcHash, destHash] = await Promise.all([getSrcHash(), sha256File(candidate)]);
+        if (srcHash === destHash) {
+          return { status: 'duplicate' };
+        }
+      } catch {
+        // Unable to verify equality; treat as occupied and move to next suffix
+      }
+    }
+    return { status: 'occupied' };
+  };
+
+  const initial = await tryClaimCandidate(destPath, false);
+  if (initial.status === 'claimed') {
+    return { action: 'copy', finalPath: initial.finalPath, renamed: false };
+  }
+  if (initial.status === 'duplicate') {
+    return { action: 'skip_duplicate' };
   }
 
   const dir = path.dirname(destPath);
@@ -64,20 +104,16 @@ async function allocateUniqueDestPath(
   const base = path.basename(destPath, ext);
   for (let i = 1; i <= 500; i += 1) {
     const candidate = path.join(dir, `${base} (${i})${ext}`);
-    try {
-      const candStat = await fs.stat(candidate);
-      if (candStat.isFile() && candStat.size === srcSize) {
-        const [srcHash, candHash] = await Promise.all([sha256File(srcPath), sha256File(candidate)]);
-        if (srcHash === candHash) {
-          return { action: 'skip_duplicate' };
-        }
-      }
-    } catch {
-      return { action: 'copy', finalPath: candidate, renamed: true };
+    const attempt = await tryClaimCandidate(candidate, true);
+    if (attempt.status === 'claimed') {
+      return { action: 'copy', finalPath: attempt.finalPath, renamed: true };
+    }
+    if (attempt.status === 'duplicate') {
+      return { action: 'skip_duplicate' };
     }
   }
 
-  throw new Error(`目标文件名冲突过多，无法导入：${path.basename(destPath)}`);
+  throw new Error('目标文件名冲突过多，无法导入');
 }
 
 async function collectImportTasks(
@@ -101,8 +137,12 @@ async function collectImportTasks(
         skippedIgnoredCount += 1;
         continue;
       }
+      if (entry.isSymbolicLink()) {
+        skippedIgnoredCount += 1;
+        continue;
+      }
       const fullPath = path.join(dirPath, entry.name);
-      if (isPathInsideOrEqual(fullPath, mountRoot) || isPathInsideOrEqual(fullPath, cipherRoot)) {
+      if (isPathOverlapRealSync(fullPath, mountRoot) || isPathOverlapRealSync(fullPath, cipherRoot)) {
         skippedIgnoredCount += 1;
         continue;
       }
@@ -128,12 +168,10 @@ async function collectImportTasks(
 
   for (const rawSource of sourcePaths) {
     const resolvedSrc = path.resolve(rawSource);
-    // Block importing from inside the vault mount/cipher or importing an ancestor of them
+    // Block importing from inside the vault mount/cipher or importing an ancestor of them (realpath + case-insensitive)
     if (
-      isPathInsideOrEqual(resolvedSrc, mountRoot) ||
-      isPathInsideOrEqual(resolvedSrc, cipherRoot) ||
-      isPathInsideOrEqual(mountRoot, resolvedSrc) ||
-      isPathInsideOrEqual(cipherRoot, resolvedSrc)
+      isPathOverlapRealSync(resolvedSrc, mountRoot) ||
+      isPathOverlapRealSync(resolvedSrc, cipherRoot)
     ) {
       skippedIgnoredCount += 1;
       continue;
@@ -169,9 +207,140 @@ async function collectImportTasks(
 }
 
 /**
+ * Verifies the Cryptomator virtual mount is still actively mounted on the same device ID
+ * before writing any plaintext bytes, preventing unencrypted writes to local APFS if the vault locks mid-import.
+ */
+async function assertMountStillMounted(mountRoot: string, expectedDev: number): Promise<void> {
+  let stat;
+  try {
+    stat = await fs.stat(mountRoot);
+  } catch {
+    throw new Error('保险库挂载点已断开，已立即中止导入以防明文落盘');
+  }
+  if (!stat.isDirectory() || stat.dev !== expectedDev) {
+    throw new Error('保险库在导入中途已锁定或卸载，已立即中止以防明文写入本地磁盘');
+  }
+}
+
+/**
+ * Creates subdirectories strictly inside an already-mounted `mountRoot` without ever
+ * recreating `mountRoot` itself on the underlying local disk.
+ */
+async function ensureSubdirInsideMount(
+  mountRoot: string,
+  targetDir: string,
+  expectedDev: number
+): Promise<void> {
+  await assertMountStillMounted(mountRoot, expectedDev);
+  const rel = path.relative(mountRoot, targetDir);
+  if (!rel || rel === '.') return;
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('目标路径超出保险库挂载目录范围');
+  }
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = mountRoot;
+  for (const part of parts) {
+    await assertMountStillMounted(mountRoot, expectedDev);
+    cur = path.join(cur, part);
+    try {
+      await fs.mkdir(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+        throw err;
+      }
+    }
+  }
+}
+
+const NESTED_VAULT_MARKERS = ['vault.cryptomator', 'masterkey.cryptomator'];
+
+async function isCryptomatorVaultDir(dirPath: string): Promise<boolean> {
+  for (const marker of NESTED_VAULT_MARKERS) {
+    try {
+      const st = await fs.lstat(path.join(dirPath, marker));
+      if (st.isFile()) return true;
+    } catch {
+      // not present
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether `targetRoot` or any ancestor between `mountRoot` and `targetRoot`
+ * is a nested Cryptomator vault directory (`vault.cryptomator` / `masterkey.cryptomator`).
+ */
+async function assertNotInsideNestedVault(mountRoot: string, targetRoot: string): Promise<void> {
+  const rel = path.relative(mountRoot, targetRoot);
+  if (!rel || rel === '.') return;
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = mountRoot;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    if (await isCryptomatorVaultDir(cur)) {
+      const relNested = path.relative(mountRoot, cur).split(path.sep).join('/');
+      throw new Error(
+        `安全拦截：目标目录位于嵌套子保险库「/${relNested}」内（检测到 vault.cryptomator / masterkey.cryptomator），禁止直接写入明文。请将该子保险库单独添加到左侧列表，解锁后切换到子保险库再导入。`
+      );
+    }
+  }
+}
+
+/**
+ * Lists existing subdirectories inside an unlocked vault's mount point for target-folder selection,
+ * flagging nested Cryptomator vault directories and never descending into their ciphertext internals.
+ */
+export async function listVaultImportDirectories(
+  db: VaultDatabase,
+  vaultId: string
+): Promise<VaultImportDirInfo[]> {
+  const vault = db.getVault(vaultId);
+  if (!vault) throw new Error('保险库不存在');
+
+  const status = inspectVaultStatus(vault);
+  if (status.lockState !== 'unlocked') {
+    return [];
+  }
+
+  const mountRoot = path.resolve(vault.mountPointPath);
+  const dirs: VaultImportDirInfo[] = [];
+  const MAX_DIRS = 500;
+  const MAX_DEPTH = 6;
+
+  const walk = async (currentDir: string, relPrefix: string, depth: number) => {
+    if (depth > MAX_DEPTH || dirs.length >= MAX_DIRS) return;
+    let entries;
+    try {
+      entries = await fs.readdir(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (dirs.length >= MAX_DIRS) break;
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (shouldIgnoreEntry(entry.name)) continue;
+
+      const fullPath = path.join(currentDir, entry.name);
+      const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const isNestedVault = await isCryptomatorVaultDir(fullPath);
+      dirs.push({ relPath: nextRel, isNestedVault });
+
+      // Never descend into nested Cryptomator vault internals (`d/XX/...`)
+      if (!isNestedVault) {
+        await walk(fullPath, nextRel, depth + 1);
+      }
+    }
+  };
+
+  await walk(mountRoot, '', 1);
+  dirs.sort((a, b) => a.relPath.localeCompare(b.relPath, 'zh-CN'));
+  return dirs;
+}
+
+/**
  * Copies user-selected files and directories directly into the unlocked writable Cryptomator
  * mount directory without opening Finder, automatically filtering macOS junk (.DS_Store / ._*)
- * and preventing silent overwrites.
+ * and preventing silent overwrites or mid-import unmount plaintext leaks.
  */
 export async function importFilesIntoVault(
   db: VaultDatabase,
@@ -196,12 +365,20 @@ export async function importFilesIntoVault(
 
   const mountRoot = path.resolve(vault.mountPointPath);
   const cipherRoot = path.resolve(vault.cipherRootPath);
+  const initialMountStat = await fs.stat(mountRoot);
+  if (!initialMountStat.isDirectory()) {
+    throw new Error('保险库挂载点不可用');
+  }
+  const expectedMountDev = initialMountStat.dev;
+
   const cleanSubDir = sanitizeSubDir(targetSubDir);
   const targetRoot = cleanSubDir ? path.resolve(mountRoot, cleanSubDir) : mountRoot;
 
-  if (!isPathInsideOrEqual(targetRoot, mountRoot)) {
+  if (!isPathInsideOrEqualRealSync(targetRoot, mountRoot)) {
     throw new Error('目标路径超出保险库挂载目录范围');
   }
+
+  await assertNotInsideNestedVault(mountRoot, targetRoot);
 
   const { tasks, skippedIgnoredCount } = await collectImportTasks(
     sourcePaths,
@@ -221,7 +398,7 @@ export async function importFilesIntoVault(
     };
   }
 
-  await fs.mkdir(targetRoot, { recursive: true });
+  await ensureSubdirInsideMount(mountRoot, targetRoot, expectedMountDev);
 
   let importedCount = 0;
   let renamedCount = 0;
@@ -230,32 +407,43 @@ export async function importFilesIntoVault(
   let firstError: string | undefined;
   let totalBytes = 0;
 
-  let cursor = 0;
+  const reservedPaths = new Set<string>();
+  const abortController = new AbortController();
   const concurrency = Math.min(4, Math.max(1, tasks.length));
 
-  const worker = async () => {
-    while (true) {
-      const idx = cursor;
-      cursor += 1;
-      if (idx >= tasks.length) break;
-
-      const task = tasks[idx];
+  await runWithConcurrency(
+    tasks,
+    concurrency,
+    async (task) => {
       const desiredDest = path.resolve(targetRoot, task.relDestPath);
-      if (!isPathInsideOrEqual(desiredDest, targetRoot)) {
+      if (!isPathInsideOrEqualRealSync(desiredDest, targetRoot)) {
         failedCount += 1;
-        continue;
+        return;
       }
 
+      let claimedPath: string | null = null;
       try {
-        await fs.mkdir(path.dirname(desiredDest), { recursive: true });
-        const decision = await allocateUniqueDestPath(desiredDest, task.srcPath, task.fileSize);
+        await assertMountStillMounted(mountRoot, expectedMountDev);
+        await ensureSubdirInsideMount(mountRoot, path.dirname(desiredDest), expectedMountDev);
+        const decision = await allocateUniqueDestPath(
+          desiredDest,
+          task.srcPath,
+          task.fileSize,
+          reservedPaths
+        );
         if (decision.action === 'skip_duplicate') {
           skippedDuplicateCount += 1;
-          continue;
+          return;
         }
-        // Stream copy instead of fs.copyFile so macOS xattrs (e.g. quarantine / FinderInfo on
-        // HEIC photos) are never copied onto FUSE-T/WebDAV mounts (prevents EPERM & ._* sidecars).
-        await pipeline(createReadStream(task.srcPath), createWriteStream(decision.finalPath));
+        claimedPath = decision.finalPath;
+        await assertMountStillMounted(mountRoot, expectedMountDev);
+
+        // Stream copy with exclusive create ('wx') so we never overwrite an existing file
+        // and never copy macOS xattrs (prevents EPERM & ._* sidecars on FUSE-T/WebDAV).
+        await pipeline(
+          createReadStream(task.srcPath),
+          createWriteStream(decision.finalPath, { flags: 'wx' })
+        );
         await fs.utimes(decision.finalPath, task.atime, task.mtime).catch(() => {});
         importedCount += 1;
         if (decision.renamed) {
@@ -264,22 +452,35 @@ export async function importFilesIntoVault(
         totalBytes += task.fileSize;
       } catch (err) {
         failedCount += 1;
-        const msg = err instanceof Error ? err.message : String(err);
+        if (claimedPath) {
+          // Clean up any partial file left by an aborted/failed stream
+          await fs.unlink(claimedPath).catch(() => {});
+        }
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : undefined;
+        const msg = err instanceof Error ? err.message : '导入失败';
         if (!firstError) firstError = msg;
+        if (msg.includes('锁定或卸载') || msg.includes('挂载点已断开')) {
+          abortController.abort();
+        }
+        // Privacy-safe logging: never log plaintext file paths or raw OS error strings containing paths
         safeLog.warn('MediaImport', 'Failed to import file into vault', {
           vaultId,
-          relDestPath: task.relDestPath,
-          error: msg
+          errorCode: code ?? 'UNKNOWN'
         });
+      } finally {
+        if (claimedPath) {
+          reservedPaths.delete(normalizePathForCompare(claimedPath));
+        }
       }
-    }
-  };
-
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    },
+    abortController.signal
+  );
 
   safeLog.info('MediaImport', 'Completed vault media import', {
     vaultId,
-    targetSubDir: cleanSubDir,
     importedCount,
     renamedCount,
     skippedDuplicateCount,

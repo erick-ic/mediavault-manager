@@ -44,6 +44,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({ initial, onClose, onSubm
   const [customMountPath, setCustomMountPath] = useState(initial?.mountPointPath ?? '');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const userEditedMountRef = React.useRef(false);
 
   useEscClose(true, onClose, saving);
 
@@ -52,6 +53,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({ initial, onClose, onSubm
     void window.mediaVault.getMountPrefixDefaults().then((defaults) => {
       if (!active) return;
       setPrefixDefaults(defaults);
+      if (userEditedMountRef.current) return;
 
       if (initial?.mountPointPath) {
         const raw = initial.mountPointPath.trim();
@@ -89,6 +91,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({ initial, onClose, onSubm
   }, [mountMode, mountDriveName, customMountPath, prefixDefaults]);
 
   const switchMountMode = (nextMode: MountMode) => {
+    userEditedMountRef.current = true;
     setError(null);
     if (nextMode === 'custom') {
       if (resolvedMountPath && !isBareMountPrefix(resolvedMountPath, prefixDefaults)) {
@@ -176,6 +179,9 @@ export const VaultModal: React.FC<VaultModalProps> = ({ initial, onClose, onSubm
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 p-4 backdrop-blur-sm"
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={initial ? '编辑 Cryptomator 保险库' : '添加已有 Cryptomator 保险库'}
         onClick={(e) => e.stopPropagation()}
         className="glass-modal w-full max-w-xl rounded-2xl p-6"
       >
@@ -185,8 +191,9 @@ export const VaultModal: React.FC<VaultModalProps> = ({ initial, onClose, onSubm
           </h2>
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-900/5 hover:text-slate-700"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-900/5 hover:text-slate-700 disabled:opacity-40"
           >
             <X className="h-4 w-4" />
           </button>
@@ -274,7 +281,10 @@ export const VaultModal: React.FC<VaultModalProps> = ({ initial, onClose, onSubm
                 <input
                   type="text"
                   value={customMountPath}
-                  onChange={(e) => setCustomMountPath(e.target.value)}
+                  onChange={(e) => {
+                    userEditedMountRef.current = true;
+                    setCustomMountPath(e.target.value);
+                  }}
                   className="glass-input h-full flex-1 px-3 font-mono text-[12px]"
                   placeholder="/Users/.../MyVaultMount"
                 />
@@ -302,7 +312,10 @@ export const VaultModal: React.FC<VaultModalProps> = ({ initial, onClose, onSubm
                 <input
                   type="text"
                   value={mountDriveName}
-                  onChange={(e) => setMountDriveName(e.target.value)}
+                  onChange={(e) => {
+                    userEditedMountRef.current = true;
+                    setMountDriveName(e.target.value);
+                  }}
                   className="h-full min-w-0 flex-1 bg-transparent px-2.5 font-mono text-[12.5px] font-medium text-slate-900 outline-none"
                   placeholder="驱动器名称，如 Yu"
                 />
@@ -331,6 +344,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({ initial, onClose, onSubm
           <div className="flex items-center justify-center gap-5 border-t border-slate-900/[0.06] pt-4">
             <button
               type="button"
+              disabled={saving}
               onClick={onClose}
               className="btn-base btn-secondary min-w-[112px] justify-center px-4"
             >

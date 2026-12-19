@@ -49,6 +49,135 @@ interface DashboardViewProps {
   onRevealCipher: () => void;
 }
 
+const WORKFLOW_GUIDES = {
+  backup: {
+    title: '日常加密 → 刷新图库 → 生成批次 → 上传确认',
+    steps: [
+      {
+        title: '1. 解锁并放入媒体',
+        desc: '在 Cryptomator 中解锁保险库，将新图片/视频整理到挂载目录中。'
+      },
+      {
+        title: '2. 刷新图库索引（→ 待备份）',
+        desc: '点击「刷新图库索引」，更新本应用图库与缩略图；新入库文件自动标记为「待备份」。'
+      },
+      {
+        title: '3. 锁定并生成批次（→ 待上传）',
+        desc: '先在 Cryptomator 中锁定保险库，到「网盘上传批次」点击「扫描密文并生成上传批次」，关联媒体转为「待上传百度网盘」。'
+      },
+      {
+        title: '4. 上传网盘并确认（→ 已上传）',
+        desc: '将本次变动密文手动上传至百度网盘，传完后点击「我已上传百度网盘，确认并联动索引」，关联媒体自动转为「已上传百度网盘」。'
+      }
+    ]
+  },
+  archiveDelete: {
+    title: '解锁态只读入队 → 核对缩略图 → 锁定态一键执行归档或彻底删除',
+    steps: [
+      {
+        title: '1. 解锁态只读挑文件入队',
+        desc: '在「全部媒体」或「重复文件」中（推荐只读解锁），将已确认上传的文件点「加入归档队列」，或将不再需要的文件加入「待彻底删除」队列，全程零写入加密卷。'
+      },
+      {
+        title: '2. 「待执行队列」核对缩略图',
+        desc: '打开左侧「密文与恢复 → 待执行队列」，逐项核对缩略图、原文件名、任务标签（云端归档 / 彻底删除）与预计释放空间，可随时移出调整。'
+      },
+      {
+        title: '3. 锁定后一键安全执行',
+        desc: '在 Cryptomator 中锁定保险库进入静止态，在「待执行队列」点「确认执行队列」：系统校验 SHA-256 后安全删除对应本地 .c9r，并自动更新「确定保存文件清单」。'
+      },
+      {
+        title: '4. 归档随时取回 / 删除同步云端',
+        desc: '已归档文件保留在「已归档」与确定保存清单中，后续上传不会误报删除，随时可下回原位恢复；彻底删除项已移出清单，可在「网盘上传批次」生成新批次同步清理网盘。'
+      }
+    ]
+  },
+  dailyVerify: {
+    title: '上传后 5 秒对账 → 骨架冷备 → 每月 1 分钟云端抽检',
+    steps: [
+      {
+        title: '1. 每次上传后：5 秒属性对账',
+        desc: '在「网盘上传批次」对照「属性对账卡」核对百度网盘根目录文件总数与总大小；若出现红色关键元数据提醒，确保上传时选了「覆盖原文件」。'
+      },
+      {
+        title: '2. 目录变动后：导出骨架急救包',
+        desc: '进入「恢复与校验中心 → 密文完整性核对」点「导出骨架急救包」，将仅几 MB 的 .mvskeleton 存一份到 U 盘或第二网盘，彻底兜底防全盘失联。'
+      },
+      {
+        title: '3. 每隔 1~2 个月：1 分钟云端抽检',
+        desc: '打开「恢复与校验中心 → 网盘云端抽检」，复制 3~6 个文件名粘贴到百度网盘顶部搜索框下载到临时目录，点「选择下载文件立即校验」即可，验完删掉临时目录。'
+      },
+      {
+        title: '4. 定期体检：防冲突与静默损坏',
+        desc: '在「密文完整性核对」点「体检本地密文结构」排查 (1) 冲突副本与截断文件；解锁后可点「媒体可读性抽查」做全内容 SHA-256 分块真校验。'
+      }
+    ]
+  },
+  quickRestore: {
+    title: '本地误删或已归档文件 → 本机原位快速恢复',
+    steps: [
+      {
+        title: '1. 勾选文件生成下载清单',
+        desc: '在左侧「缺失文件」或「已归档」勾选需取回项，点「云盘下载清单」逐条或一键复制密文路径去百度网盘下载。'
+      },
+      {
+        title: '2. 锁定 Cryptomator',
+        desc: '下载完成后，先在 Cryptomator 中锁定当前保险库进入静止态。'
+      },
+      {
+        title: '3. 一键自动归位密文',
+        desc: '进入「恢复与校验中心 → 本机快速恢复」选择刚下载的 .c9r 文件或文件夹，应用自动校验 SHA-256 并精准放回原目录，同时自动恢复为本地活跃状态。'
+      },
+      {
+        title: '4. 重新解锁即可浏览',
+        desc: '解锁 Cryptomator 后原文件即恢复可读，必要时点击「刷新图库索引」同步最新状态。'
+      }
+    ]
+  },
+  download: {
+    title: '本地定位资源 → 百度网盘按需下载单个文件',
+    steps: [
+      {
+        title: '1. 媒体库选中目标文件',
+        desc: '在左侧「全部媒体 / 图片 / 视频」中通过搜索、标签或预览找到需要从云端取回的文件。'
+      },
+      {
+        title: '2. 查看对应密文路径',
+        desc: '在右侧属性栏查看已自动匹配的 d/xx/xxxx/*.c9r 路径（未关联时点击「匹配本地密文」即可）。'
+      },
+      {
+        title: '3. 生成按需下载清单',
+        desc: '点击「生成百度网盘按需下载清单」，清单包含该密文文件及几 KB 必备元数据文件。'
+      },
+      {
+        title: '4. 独立文件夹解锁取出',
+        desc: '从百度网盘按清单下载后放入新文件夹并用 Cryptomator 解锁，即可取出单文件，无需下全库。'
+      }
+    ]
+  },
+  restore: {
+    title: '全库恢复校验 / 换新 Mac 迁移',
+    steps: [
+      {
+        title: '1. 下载至独立暂存目录',
+        desc: '从百度网盘下载加密仓库到新的独立目录，切勿直接覆盖正在使用的正式保险库。'
+      },
+      {
+        title: '2. SHA-256 完整性校验',
+        desc: '在「恢复与校验中心 → 密文完整性核对」切换至「外部恢复 / 冷备目录」，选择历史基准快照逐文件核对是否有缺失或损坏。'
+      },
+      {
+        title: '3. 解锁后媒体抽查',
+        desc: '用 Cryptomator 解锁保险库后，在「媒体抽查与索引」点击「开始抽查」自动检测图片/视频能否正常解码。'
+      },
+      {
+        title: '4. 换机导出加密备份',
+        desc: '在「恢复与校验中心 → 换机迁移」设置迁移口令导出 .mvbackup，在新 Mac 导入即可还原全部标签与批次。'
+      }
+    ]
+  }
+} as const;
+
 export const DashboardView: React.FC<DashboardViewProps> = ({
   vault,
   stats,
@@ -87,15 +216,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   });
 
   const toggleRecentPreview = () => {
-    setRecentPreviewVisible((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem('mediavault.dashboard.recentPreviewVisible', String(next));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return next;
-    });
+    const next = !recentPreviewVisible;
+    setRecentPreviewVisible(next);
+    try {
+      window.localStorage.setItem('mediavault.dashboard.recentPreviewVisible', String(next));
+    } catch {
+      // Ignore storage quota errors
+    }
   };
 
   const totalActive = stats.totalCount;
@@ -116,135 +243,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const radius = 50;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - backupPercent / 100);
-
-  const WORKFLOW_GUIDES = {
-    backup: {
-      title: '日常加密 → 刷新图库 → 生成批次 → 上传确认',
-      steps: [
-        {
-          title: '1. 解锁并放入媒体',
-          desc: '在 Cryptomator 中解锁保险库，将新图片/视频整理到挂载目录中。'
-        },
-        {
-          title: '2. 刷新图库索引（→ 待备份）',
-          desc: '点击「刷新图库索引」，更新本应用图库与缩略图；新入库文件自动标记为「待备份」。'
-        },
-        {
-          title: '3. 锁定并生成批次（→ 待上传）',
-          desc: '先在 Cryptomator 中锁定保险库，到「网盘上传批次」点击「扫描密文并生成上传批次」，关联媒体转为「待上传百度网盘」。'
-        },
-        {
-          title: '4. 上传网盘并确认（→ 已上传）',
-          desc: '将本次变动密文手动上传至百度网盘，传完后点击「我已上传百度网盘，确认并联动索引」，关联媒体自动转为「已上传百度网盘」。'
-        }
-      ]
-    },
-    archiveDelete: {
-      title: '解锁态只读入队 → 核对缩略图 → 锁定态一键执行归档或彻底删除',
-      steps: [
-        {
-          title: '1. 解锁态只读挑文件入队',
-          desc: '在「全部媒体」或「重复文件」中（推荐只读解锁），将已确认上传的文件点「加入归档队列」，或将不再需要的文件加入「待彻底删除」队列，全程零写入加密卷。'
-        },
-        {
-          title: '2. 「待执行队列」核对缩略图',
-          desc: '打开左侧「密文与恢复 → 待执行队列」，逐项核对缩略图、原文件名、任务标签（云端归档 / 彻底删除）与预计释放空间，可随时移出调整。'
-        },
-        {
-          title: '3. 锁定后一键安全执行',
-          desc: '在 Cryptomator 中锁定保险库进入静止态，在「待执行队列」点「确认执行队列」：系统校验 SHA-256 后安全删除对应本地 .c9r，并自动更新「确定保存文件清单」。'
-        },
-        {
-          title: '4. 归档随时取回 / 删除同步云端',
-          desc: '已归档文件保留在「已归档」与确定保存清单中，后续上传不会误报删除，随时可下回原位恢复；彻底删除项已移出清单，可在「网盘上传批次」生成新批次同步清理网盘。'
-        }
-      ]
-    },
-    dailyVerify: {
-      title: '上传后 5 秒对账 → 骨架冷备 → 每月 1 分钟云端抽检',
-      steps: [
-        {
-          title: '1. 每次上传后：5 秒属性对账',
-          desc: '在「网盘上传批次」对照「属性对账卡」核对百度网盘根目录文件总数与总大小；若出现红色关键元数据提醒，确保上传时选了「覆盖原文件」。'
-        },
-        {
-          title: '2. 目录变动后：导出骨架急救包',
-          desc: '进入「恢复与校验中心 → 密文完整性核对」点「导出骨架急救包」，将仅几 MB 的 .mvskeleton 存一份到 U 盘或第二网盘，彻底兜底防全盘失联。'
-        },
-        {
-          title: '3. 每隔 1~2 个月：1 分钟云端抽检',
-          desc: '打开「恢复与校验中心 → 网盘云端抽检」，复制 3~6 个文件名粘贴到百度网盘顶部搜索框下载到临时目录，点「选择下载文件立即校验」即可，验完删掉临时目录。'
-        },
-        {
-          title: '4. 定期体检：防冲突与静默损坏',
-          desc: '在「密文完整性核对」点「体检本地密文结构」排查 (1) 冲突副本与截断文件；解锁后可点「媒体可读性抽查」做全内容 SHA-256 分块真校验。'
-        }
-      ]
-    },
-    quickRestore: {
-      title: '本地误删或已归档文件 → 本机原位快速恢复',
-      steps: [
-        {
-          title: '1. 勾选文件生成下载清单',
-          desc: '在左侧「缺失文件」或「已归档」勾选需取回项，点「云盘下载清单」逐条或一键复制密文路径去百度网盘下载。'
-        },
-        {
-          title: '2. 锁定 Cryptomator',
-          desc: '下载完成后，先在 Cryptomator 中锁定当前保险库进入静止态。'
-        },
-        {
-          title: '3. 一键自动归位密文',
-          desc: '进入「恢复与校验中心 → 本机快速恢复」选择刚下载的 .c9r 文件或文件夹，应用自动校验 SHA-256 并精准放回原目录，同时自动恢复为本地活跃状态。'
-        },
-        {
-          title: '4. 重新解锁即可浏览',
-          desc: '解锁 Cryptomator 后原文件即恢复可读，必要时点击「刷新图库索引」同步最新状态。'
-        }
-      ]
-    },
-    download: {
-      title: '本地定位资源 → 百度网盘按需下载单个文件',
-      steps: [
-        {
-          title: '1. 媒体库选中目标文件',
-          desc: '在左侧「全部媒体 / 图片 / 视频」中通过搜索、标签或预览找到需要从云端取回的文件。'
-        },
-        {
-          title: '2. 查看对应密文路径',
-          desc: '在右侧属性栏查看已自动匹配的 d/xx/xxxx/*.c9r 路径（未关联时点击「匹配本地密文」即可）。'
-        },
-        {
-          title: '3. 生成按需下载清单',
-          desc: '点击「生成百度网盘按需下载清单」，清单包含该密文文件及几 KB 必备元数据文件。'
-        },
-        {
-          title: '4. 独立文件夹解锁取出',
-          desc: '从百度网盘按清单下载后放入新文件夹并用 Cryptomator 解锁，即可取出单文件，无需下全库。'
-        }
-      ]
-    },
-    restore: {
-      title: '全库恢复校验 / 换新 Mac 迁移',
-      steps: [
-        {
-          title: '1. 下载至独立暂存目录',
-          desc: '从百度网盘下载加密仓库到新的独立目录，切勿直接覆盖正在使用的正式保险库。'
-        },
-        {
-          title: '2. SHA-256 完整性校验',
-          desc: '在「恢复与校验中心 → 密文完整性核对」切换至「外部恢复 / 冷备目录」，选择历史基准快照逐文件核对是否有缺失或损坏。'
-        },
-        {
-          title: '3. 解锁后媒体抽查',
-          desc: '用 Cryptomator 解锁保险库后，在「媒体抽查与索引」点击「开始抽查」自动检测图片/视频能否正常解码。'
-        },
-        {
-          title: '4. 换机导出加密备份',
-          desc: '在「恢复与校验中心 → 换机迁移」设置迁移口令导出 .mvbackup，在新 Mac 导入即可还原全部标签与批次。'
-        }
-      ]
-    }
-  } as const;
 
   return (
     <div className="mx-auto max-w-6xl space-y-5 p-6">
@@ -786,6 +784,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       src={`mv-thumb://${item.id}`}
                       alt={item.fileName}
                       loading="lazy"
+                      decoding="async"
                       className={`h-full w-full object-cover transition-all duration-300 ${
                         recentPreviewVisible
                           ? 'group-hover:scale-105'

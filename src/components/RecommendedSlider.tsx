@@ -71,6 +71,7 @@ export const RecommendedSlider: React.FC<RecommendedSliderProps> = ({
         {/* Native Range Input overlay for full drag / click / keyboard accessibility */}
         <input
           type="range"
+          aria-label={label}
           min={min}
           max={max}
           step={step}

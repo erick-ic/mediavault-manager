@@ -61,6 +61,7 @@ async function main() {
   }
 
   const icnsBuf = await buildIcnsBuffer(srcPng);
+  fs.mkdirSync(path.dirname(outIcns), { recursive: true });
   fs.writeFileSync(outIcns, icnsBuf);
   console.log(`Generated macOS icon bundle: ${outIcns} (${icnsBuf.length} bytes)`);
 

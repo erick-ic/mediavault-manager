@@ -1,12 +1,23 @@
 import { useEffect, useRef } from 'react';
 
+export const ESC_PRIORITY = {
+  PANEL: 10,
+  MODAL: 20,
+  PREVIEW: 30,
+  CONFIRM: 40
+} as const;
+
 type EscLayer =
-  | { id: number; mode: 'close'; onCloseRef: { current: () => void } }
-  | { id: number; mode: 'retain' };
+  | { id: number; mode: 'close'; priority: number; onCloseRef: { current: () => void } }
+  | { id: number; mode: 'retain'; priority: number };
 
 let nextLayerId = 1;
 const layerStack: EscLayer[] = [];
 let listening = false;
+
+export function hasActiveEscRetainLayer(): boolean {
+  return layerStack.some((layer) => layer.mode === 'retain');
+}
 
 function handleGlobalKeyDown(e: KeyboardEvent) {
   if (e.key !== 'Escape' || e.isComposing) return;
@@ -14,17 +25,23 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
 
   // Preserve confirmation dialogs (delete confirm, cancel confirm, etc.)
   // and prevent ESC from closing underlying functional modals while a confirm dialog is open.
-  if (layerStack.some((layer) => layer.mode === 'retain')) {
+  if (hasActiveEscRetainLayer()) {
     return;
   }
 
-  for (let i = layerStack.length - 1; i >= 0; i -= 1) {
+  // Pick the highest-priority close layer (breaking ties by most-recently pushed LIFO order)
+  let bestLayer: Extract<EscLayer, { mode: 'close' }> | null = null;
+  for (let i = 0; i < layerStack.length; i += 1) {
     const layer = layerStack[i];
-    if (layer.mode === 'close') {
-      e.preventDefault();
-      layer.onCloseRef.current();
-      return;
+    if (layer.mode !== 'close') continue;
+    if (!bestLayer || layer.priority >= bestLayer.priority) {
+      bestLayer = layer;
     }
+  }
+
+  if (bestLayer) {
+    e.preventDefault();
+    bestLayer.onCloseRef.current();
   }
 }
 
@@ -52,19 +69,24 @@ function removeLayer(id: number) {
 }
 
 /**
- * Registers a functional modal/popup to close when pressing ESC (LIFO order).
+ * Registers a functional modal/popup to close when pressing ESC (ordered by priority, then LIFO).
  * Automatically paused if any confirmation dialog (`useEscRetain`) is open.
  */
-export function useEscClose(open: boolean, onClose: () => void, disabled = false) {
+export function useEscClose(
+  open: boolean,
+  onClose: () => void,
+  disabled = false,
+  priority: number = ESC_PRIORITY.MODAL
+) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open || disabled) return;
     const id = nextLayerId++;
-    pushLayer({ id, mode: 'close', onCloseRef });
+    pushLayer({ id, mode: 'close', priority, onCloseRef });
     return () => removeLayer(id);
-  }, [open, disabled]);
+  }, [open, disabled, priority]);
 }
 
 /**
@@ -75,7 +97,7 @@ export function useEscRetain(open: boolean) {
   useEffect(() => {
     if (!open) return;
     const id = nextLayerId++;
-    pushLayer({ id, mode: 'retain' });
+    pushLayer({ id, mode: 'retain', priority: ESC_PRIORITY.CONFIRM });
     return () => removeLayer(id);
   }, [open]);
 }

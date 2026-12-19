@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import { decryptBuffer, encryptBuffer } from '../security/crypto';
 import { safeLog } from '../security/logger';
@@ -21,22 +23,69 @@ export class EncryptedThumbnailStore {
   }
 
   private filePathFor(mediaId: string): string {
-    // Sanitize to prevent path traversal
+    // Sanitize to prevent path traversal and reject empty IDs
     const safeId = mediaId.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId) {
+      throw new Error('Invalid thumbnail mediaId');
+    }
     return path.join(this.dirPath, `${safeId}.enc`);
   }
 
   has(mediaId: string): boolean {
-    return fs.existsSync(this.filePathFor(mediaId));
+    try {
+      return fs.existsSync(this.filePathFor(mediaId));
+    } catch {
+      return false;
+    }
+  }
+
+  async listStoredMediaIdsAsync(): Promise<Set<string>> {
+    const ids = new Set<string>();
+    try {
+      const entries = await fsPromises.readdir(this.dirPath, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isFile() && entry.name.endsWith('.enc')) {
+          ids.add(entry.name.slice(0, -4));
+        }
+      }
+    } catch {
+      // Directory missing or unreadable
+    }
+    return ids;
   }
 
   put(mediaId: string, jpegBytes: Buffer): void {
     const encrypted = encryptBuffer(jpegBytes, this.key32);
     const target = this.filePathFor(mediaId);
-    const tmp = `${target}.tmp`;
-    fs.writeFileSync(tmp, encrypted, { mode: 0o600 });
-    fs.renameSync(tmp, target);
-    this.setMem(mediaId, jpegBytes);
+    const tmp = `${target}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, encrypted, { mode: 0o600 });
+      fs.renameSync(tmp, target);
+      this.setMem(mediaId, jpegBytes);
+    } finally {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
+  async putAsync(mediaId: string, jpegBytes: Buffer): Promise<void> {
+    const encrypted = encryptBuffer(jpegBytes, this.key32);
+    const target = this.filePathFor(mediaId);
+    const tmp = `${target}.${crypto.randomUUID()}.tmp`;
+    try {
+      await fsPromises.writeFile(tmp, encrypted, { mode: 0o600 });
+      await fsPromises.rename(tmp, target);
+      this.setMem(mediaId, jpegBytes);
+    } finally {
+      try {
+        await fsPromises.unlink(tmp);
+      } catch {
+        // ignore if already renamed or not created
+      }
+    }
   }
 
   get(mediaId: string): Buffer | null {
@@ -48,7 +97,12 @@ export class EncryptedThumbnailStore {
       return cached;
     }
 
-    const target = this.filePathFor(mediaId);
+    let target: string;
+    try {
+      target = this.filePathFor(mediaId);
+    } catch {
+      return null;
+    }
     if (!fs.existsSync(target)) {
       return null;
     }
@@ -64,9 +118,43 @@ export class EncryptedThumbnailStore {
     }
   }
 
+  async getAsync(mediaId: string): Promise<Buffer | null> {
+    const cached = this.memCache.get(mediaId);
+    if (cached) {
+      this.memCache.delete(mediaId);
+      this.memCache.set(mediaId, cached);
+      return cached;
+    }
+
+    let target: string;
+    try {
+      target = this.filePathFor(mediaId);
+    } catch {
+      return null;
+    }
+
+    try {
+      const payload = await fsPromises.readFile(target);
+      const plaintext = decryptBuffer(payload, this.key32);
+      this.setMem(mediaId, plaintext);
+      return plaintext;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
+      }
+      safeLog.error('ThumbnailStore', 'Failed to decrypt thumbnail', err);
+      return null;
+    }
+  }
+
   delete(mediaId: string): boolean {
     this.memCache.delete(mediaId);
-    const target = this.filePathFor(mediaId);
+    let target: string;
+    try {
+      target = this.filePathFor(mediaId);
+    } catch {
+      return false;
+    }
     if (fs.existsSync(target)) {
       fs.unlinkSync(target);
       return true;
@@ -88,8 +176,25 @@ export class EncryptedThumbnailStore {
     return deleted;
   }
 
+  async deleteManyAsync(mediaIds: Iterable<string>): Promise<number> {
+    let deleted = 0;
+    for (const id of mediaIds) {
+      this.memCache.delete(id);
+      try {
+        const target = this.filePathFor(id);
+        await fsPromises.unlink(target);
+        deleted += 1;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          safeLog.error('ThumbnailStore', 'Failed to delete thumbnail file', err);
+        }
+      }
+    }
+    return deleted;
+  }
+
   /**
-   * Removes orphaned encrypted thumbnail files (`.enc` / `.enc.tmp`) whose media IDs
+   * Removes orphaned encrypted thumbnail files (`.enc` / `*.tmp`) whose media IDs
    * no longer exist in the database.
    */
   pruneOrphans(validMediaIds: Set<string>): number {
@@ -100,7 +205,7 @@ export class EncryptedThumbnailStore {
       for (const entry of entries) {
         if (!entry.isFile()) continue;
         const name = entry.name;
-        if (name.endsWith('.enc.tmp')) {
+        if (name.endsWith('.tmp')) {
           try {
             fs.unlinkSync(path.join(this.dirPath, name));
             removed += 1;
@@ -126,6 +231,47 @@ export class EncryptedThumbnailStore {
       }
     } catch (err) {
       safeLog.error('ThumbnailStore', 'Failed to scan thumbnail directory for orphans', err);
+    }
+    return removed;
+  }
+
+  async pruneOrphansAsync(validMediaIds: Set<string>): Promise<number> {
+    let removed = 0;
+    try {
+      const entries = await fsPromises.readdir(this.dirPath, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const name = entry.name;
+        if (name.endsWith('.tmp')) {
+          try {
+            await fsPromises.unlink(path.join(this.dirPath, name));
+            removed += 1;
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        if (!name.endsWith('.enc')) continue;
+        const mediaId = name.slice(0, -4);
+        if (!validMediaIds.has(mediaId)) {
+          this.memCache.delete(mediaId);
+          try {
+            await fsPromises.unlink(path.join(this.dirPath, name));
+            removed += 1;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+              safeLog.error('ThumbnailStore', 'Failed to remove orphaned thumbnail', err);
+            }
+          }
+        }
+      }
+      if (removed > 0) {
+        safeLog.info('ThumbnailStore', 'Pruned orphaned encrypted thumbnails', { removed });
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        safeLog.error('ThumbnailStore', 'Failed to scan thumbnail directory for orphans', err);
+      }
     }
     return removed;
   }

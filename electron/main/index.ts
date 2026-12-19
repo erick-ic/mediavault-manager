@@ -5,8 +5,10 @@ import {
   ipcMain,
   nativeImage,
   nativeTheme,
+  powerMonitor,
   protocol,
   safeStorage,
+  session,
   shell,
   systemPreferences
 } from 'electron';
@@ -33,10 +35,20 @@ import {
   generateCipherChangeBatch,
   stageBatchUploadDirectory
 } from './scanner/cipherScanner';
-import { isHeifExt, transcodeHeicToJpegBuffer } from './scanner/mediaProcessor';
+import {
+  classifyMediaExt,
+  cleanupHeicTempDir,
+  isHeifExt,
+  transcodeHeicToJpegBuffer
+} from './scanner/mediaProcessor';
 import { PlainMediaScanner } from './scanner/plainScanner';
 import { KeyStore } from './security/keyStore';
 import { safeLog } from './security/logger';
+import {
+  isPathInsideOrEqualRealSync,
+  resolveContainedRealPathSync,
+  writeFileAtomicSync
+} from './security/pathGuard';
 import { VaultDatabase } from './storage/database';
 import {
   exportPortableEncryptedBackup,
@@ -48,6 +60,7 @@ import {
   syncRetainedManifestFile
 } from './storage/retainedManifest';
 import { EncryptedThumbnailStore } from './storage/thumbnailStore';
+import { importFilesIntoVault, listVaultImportDirectories } from './vault/mediaImport';
 import {
   executeOffloadQueue,
   getOffloadQueueDetail,
@@ -55,8 +68,11 @@ import {
   permanentlyDeleteCloudOrMissingMedia,
   previewOffloadMedia
 } from './vault/mediaOffload';
-import { importFilesIntoVault } from './vault/mediaImport';
-import { inspectVaultStatus } from './vault/vaultManager';
+import {
+  inspectVaultStatus,
+  inspectVaultStatusAsync,
+  invalidateVaultStatusCache
+} from './vault/vaultManager';
 import { autoPlaceDownloadedCipherFiles } from './verifier/cipherPlacer';
 import {
   analyzeDownloadedCloudFilesForDeletion,
@@ -64,27 +80,33 @@ import {
   verifyDownloadedCloudSamples
 } from './verifier/cloudAudit';
 import {
+  spotCheckUnlockedMedia,
+  verifyCipherDirectoryAgainstSnapshot
+} from './verifier/restoreVerifier';
+import {
   exportVaultSkeletonBackup,
   restoreVaultSkeletonBackup
 } from './verifier/skeletonBackup';
 import { inspectVaultTopologyHealth } from './verifier/vaultHealth';
-import {
-  spotCheckUnlockedMedia,
-  verifyCipherDirectoryAgainstSnapshot
-} from './verifier/restoreVerifier';
 
 // Disable Chromium HTTP disk cache strictly for this app process
 app.commandLine.appendSwitch('disk-cache-size', '0');
 app.commandLine.appendSwitch('disable-http-cache');
 
+// Enforce single instance to prevent SQLITE_BUSY races and concurrent master.key.enc overwrites
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'mv-thumb',
-    privileges: { standard: true, secure: true, supportFetchAPI: true, bypassCSP: true }
+    privileges: { standard: true, secure: true, supportFetchAPI: true }
   },
   {
     scheme: 'mv-media',
-    privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, bypassCSP: true }
+    privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true }
   }
 ]);
 
@@ -96,10 +118,39 @@ let currentDbKeyHex: string;
 let thumbStore: EncryptedThumbnailStore;
 let scanner: PlainMediaScanner;
 let statusPollTimer: NodeJS.Timeout | null = null;
+let statusPollInFlight = false;
+let dbMaintenanceInProgress = false;
+
 const lastLockStates = new Map<string, VaultLockState>();
 const lastReadOnlyStates = new Map<string, boolean>();
 const recentExportedPaths = new Set<string>();
+const MAX_RECENT_EXPORTED_PATHS = 200;
 const queueRevealExpiresAt = new Map<string, number>();
+const activeCloudAudits = new Map<string, AbortController>();
+
+let cachedIconPath: string | undefined | null = null;
+let cachedAppIcon: Electron.NativeImage | undefined;
+
+function trackExportedPath(filePath: string): void {
+  if (recentExportedPaths.has(filePath)) {
+    recentExportedPaths.delete(filePath);
+  } else if (recentExportedPaths.size >= MAX_RECENT_EXPORTED_PATHS) {
+    const oldest = recentExportedPaths.values().next().value;
+    if (oldest) recentExportedPaths.delete(oldest);
+  }
+  recentExportedPaths.add(filePath);
+}
+
+function sanitizeExportName(name: string): string {
+  return name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 32) || 'vault';
+}
+
+function safeSendToRenderer(channel: string, payload: unknown): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return;
+  }
+  mainWindow.webContents.send(channel, payload);
+}
 
 function isQueueRevealActive(vaultId: string): boolean {
   const exp = queueRevealExpiresAt.get(vaultId);
@@ -118,6 +169,16 @@ function revokeQueueReveal(vaultId?: string): void {
     queueRevealExpiresAt.clear();
   }
   thumbStore?.clearMemoryCache();
+}
+
+function createScanner(concurrency: number): PlainMediaScanner {
+  return new PlainMediaScanner(db, thumbStore, {
+    concurrency,
+    batchSize: 25,
+    onProgress: (progress) => {
+      safeSendToRenderer('scan:progress', progress);
+    }
+  });
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -139,6 +200,7 @@ const MIME_BY_EXT: Record<string, string> = {
 };
 
 function resolveAppIconPath(): string | undefined {
+  if (cachedIconPath !== null) return cachedIconPath;
   const appPath = app.getAppPath();
   const candidates = [
     path.join(__dirname, '../../build/icon.png'),
@@ -150,22 +212,29 @@ function resolveAppIconPath(): string | undefined {
     path.join(__dirname, '../../dist/app-icon.png')
   ];
   for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
+    if (fs.existsSync(p)) {
+      cachedIconPath = p;
+      return p;
+    }
   }
+  cachedIconPath = undefined;
   return undefined;
 }
 
 function resolveAppIcon() {
+  if (cachedAppIcon) return cachedAppIcon;
   const iconPath = resolveAppIconPath();
   if (!iconPath) return undefined;
   const img = nativeImage.createFromPath(iconPath);
-  return img.isEmpty() ? undefined : img;
+  if (img.isEmpty()) return undefined;
+  cachedAppIcon = img;
+  return img;
 }
 
 function applyMacAppBranding(): void {
   if (process.platform !== 'darwin') return;
   const iconPath = resolveAppIconPath();
-  const iconImg = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
+  const iconImg = resolveAppIcon();
   app.setName('MediaVault Manager');
   if (iconImg && !iconImg.isEmpty()) {
     app.dock?.setIcon(iconImg);
@@ -174,6 +243,41 @@ function applyMacAppBranding(): void {
     applicationName: 'MediaVault Manager',
     applicationVersion: app.getVersion(),
     iconPath
+  });
+}
+
+function configureContentSecurityPolicy(): void {
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const cspHeader = devUrl
+    ? [
+        "default-src 'self'",
+        `script-src 'self' 'unsafe-inline' ${devUrl}`,
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob: mv-thumb: mv-media:",
+        "media-src 'self' blob: mv-media:",
+        "font-src 'self' data:",
+        `connect-src 'self' ${devUrl} ws://localhost:* ws://127.0.0.1:*`,
+        "object-src 'none'",
+        "base-uri 'self'",
+        "frame-ancestors 'none'"
+      ].join('; ')
+    : [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: mv-thumb: mv-media:",
+        "media-src 'self' mv-media:",
+        "font-src 'self' data:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "frame-ancestors 'none'"
+      ].join('; ');
+
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const responseHeaders = { ...(details.responseHeaders ?? {}) };
+    responseHeaders['Content-Security-Policy'] = [cspHeader];
+    callback({ responseHeaders });
   });
 }
 
@@ -203,7 +307,26 @@ function createWindow(): void {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true
+    }
+  });
+
+  // Block unexpected popup windows and external navigations
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const devOrigin = process.env.VITE_DEV_SERVER_URL
+      ? new URL(process.env.VITE_DEV_SERVER_URL).origin
+      : null;
+    try {
+      const parsed = new URL(targetUrl);
+      const allowed =
+        (devOrigin && parsed.origin === devOrigin) ||
+        (!devOrigin && parsed.protocol === 'file:');
+      if (!allowed) {
+        event.preventDefault();
+      }
+    } catch {
+      event.preventDefault();
     }
   });
 
@@ -224,12 +347,18 @@ function createWindow(): void {
 }
 
 function registerProtocols(): void {
-  // Decrypted thumbnail protocol (in-memory only, blocked when vault is locked)
+  // Decrypted thumbnail protocol (async I/O + lightweight DB lookup + cached async lock check)
   protocol.handle('mv-thumb', async (request) => {
+    if (dbMaintenanceInProgress) {
+      return new Response('Service Unavailable', { status: 503 });
+    }
     try {
       const url = new URL(request.url);
       const mediaId = url.hostname || url.pathname.replace(/^\/+/, '');
-      const item = db.getMediaById(mediaId);
+      if (!mediaId) {
+        return new Response('Not Found', { status: 404 });
+      }
+      const item = db.getMediaAccessInfo(mediaId);
       if (!item) {
         return new Response('Not Found', { status: 404 });
       }
@@ -237,7 +366,8 @@ function registerProtocols(): void {
       if (!vault) {
         return new Response('Not Found', { status: 404 });
       }
-      const unlocked = inspectVaultStatus(vault).lockState === 'unlocked';
+      const status = await inspectVaultStatusAsync(vault, { useCache: true });
+      const unlocked = status.lockState === 'unlocked';
       const allowedByQueueTouchId =
         !unlocked &&
         isQueueRevealActive(vault.id) &&
@@ -246,11 +376,13 @@ function registerProtocols(): void {
         thumbStore.clearMemoryCache();
         return new Response('Vault Locked', { status: 403 });
       }
-      const jpeg = thumbStore.get(mediaId);
+      const jpeg = await thumbStore.getAsync(mediaId);
       if (!jpeg) {
         return new Response('No Thumbnail', { status: 404 });
       }
-      return new Response(new Uint8Array(jpeg), {
+      // Zero-copy view over underlying Buffer
+      const body = new Uint8Array(jpeg.buffer, jpeg.byteOffset, jpeg.byteLength);
+      return new Response(body, {
         status: 200,
         headers: {
           'Content-Type': 'image/jpeg',
@@ -262,12 +394,19 @@ function registerProtocols(): void {
     }
   });
 
-  // Original media streaming protocol via Electron net.fetch (native Range/206 & auto handle cleanup)
+  // Original media streaming protocol with HTTP Range/206 support and strict realpath containment
+  // Note: Strictly requires unlocked vault (Touch ID queue reveal only covers thumbnails & filenames)
   protocol.handle('mv-media', async (request) => {
+    if (dbMaintenanceInProgress) {
+      return new Response('Service Unavailable', { status: 503 });
+    }
     try {
       const url = new URL(request.url);
       const mediaId = url.hostname || url.pathname.replace(/^\/+/, '');
-      const item = db.getMediaById(mediaId);
+      if (!mediaId) {
+        return new Response('Not Found', { status: 404 });
+      }
+      const item = db.getMediaAccessInfo(mediaId);
       if (!item) {
         return new Response('Not Found', { status: 404 });
       }
@@ -275,17 +414,20 @@ function registerProtocols(): void {
       if (!vault) {
         return new Response('Not Found', { status: 404 });
       }
-      const unlocked = inspectVaultStatus(vault).lockState === 'unlocked';
-      const allowedByQueueTouchId =
-        !unlocked &&
-        isQueueRevealActive(vault.id) &&
-        db.isMediaInOffloadQueue(vault.id, mediaId);
-      if (!unlocked && !allowedByQueueTouchId) {
+      const status = await inspectVaultStatusAsync(vault, { useCache: true });
+      if (status.lockState !== 'unlocked') {
         thumbStore.clearMemoryCache();
         return new Response('Vault Locked', { status: 403 });
       }
 
-      const fullPath = path.join(vault.mountPointPath, item.relativePath);
+      const fullPath = resolveContainedRealPathSync(vault.mountPointPath, item.relativePath, {
+        requireExists: true,
+        rejectSymlink: true
+      });
+      if (!fullPath) {
+        return new Response('Missing File', { status: 404 });
+      }
+
       const stat = await fs.promises.stat(fullPath).catch(() => null);
       if (!stat || !stat.isFile()) {
         return new Response('Missing File', { status: 404 });
@@ -295,7 +437,8 @@ function registerProtocols(): void {
       if (process.platform === 'darwin' && isHeifExt(item.mimeExt)) {
         const jpegBuf = await transcodeHeicToJpegBuffer(fullPath, { quality: 90 });
         if (jpegBuf) {
-          return new Response(new Uint8Array(jpegBuf), {
+          const body = new Uint8Array(jpegBuf.buffer, jpegBuf.byteOffset, jpegBuf.byteLength);
+          return new Response(body, {
             status: 200,
             headers: {
               'Content-Type': 'image/jpeg',
@@ -303,6 +446,7 @@ function registerProtocols(): void {
             }
           });
         }
+        return new Response('HEIC Transcode Failed', { status: 500 });
       }
 
       const fileSize = stat.size;
@@ -325,9 +469,9 @@ function registerProtocols(): void {
               } else {
                 controller.enqueue(value);
               }
-            } catch {
+            } catch (err) {
               nodeStream.destroy();
-              controller.close();
+              controller.error(err);
             }
           },
           cancel() {
@@ -339,7 +483,7 @@ function registerProtocols(): void {
 
       if (rangeHeader && fileSize > 0) {
         const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
-        if (!match) {
+        if (!match || (match[1] === '' && match[2] === '')) {
           return new Response('Range Not Satisfiable', {
             status: 416,
             headers: { 'Content-Range': `bytes */${fileSize}` }
@@ -350,14 +494,26 @@ function registerProtocols(): void {
         let end: number;
         if (match[1] === '' && match[2] !== '') {
           const suffix = Number(match[2]);
+          if (!Number.isFinite(suffix) || suffix <= 0) {
+            return new Response('Range Not Satisfiable', {
+              status: 416,
+              headers: { 'Content-Range': `bytes */${fileSize}` }
+            });
+          }
           start = Math.max(0, fileSize - suffix);
           end = fileSize - 1;
         } else {
-          start = match[1] ? Number(match[1]) : 0;
+          start = Number(match[1]);
           end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
         }
 
-        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= fileSize) {
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          start > end ||
+          start >= fileSize
+        ) {
           return new Response('Range Not Satisfiable', {
             status: 416,
             headers: { 'Content-Range': `bytes */${fileSize}` }
@@ -393,15 +549,10 @@ function registerProtocols(): void {
 }
 
 function assertExportPathOutsideVaults(targetPath: string): void {
-  const resolved = path.resolve(targetPath);
   for (const v of db.listVaults()) {
-    const cipherRoot = path.resolve(v.cipherRootPath);
-    const mountRoot = path.resolve(v.mountPointPath);
     if (
-      resolved === cipherRoot ||
-      resolved.startsWith(cipherRoot + path.sep) ||
-      resolved === mountRoot ||
-      resolved.startsWith(mountRoot + path.sep)
+      (v.cipherRootPath && isPathInsideOrEqualRealSync(targetPath, v.cipherRootPath)) ||
+      (v.mountPointPath && isPathInsideOrEqualRealSync(targetPath, v.mountPointPath))
     ) {
       throw new Error(
         `安全拦截：禁止将导出文件写入保险库「${v.name}」的密文目录或挂载目录内，请选择外部目录保存`
@@ -410,9 +561,25 @@ function assertExportPathOutsideVaults(targetPath: string): void {
   }
 }
 
+function resolveUnlockedMediaPath(vaultId: string, mediaId: string): { fullPath: string; fileName: string } | null {
+  const vault = db.getVault(vaultId);
+  const item = db.getMediaAccessInfo(mediaId);
+  if (!vault || !item || item.vaultId !== vaultId) return null;
+  if (inspectVaultStatus(vault).lockState !== 'unlocked') return null;
+  const fullPath = resolveContainedRealPathSync(vault.mountPointPath, item.relativePath, {
+    requireExists: true,
+    rejectSymlink: true
+  });
+  if (!fullPath) return null;
+  return { fullPath, fileName: path.basename(fullPath) };
+}
+
 function registerIpcHandlers(): void {
-  ipcMain.handle('vault:list', (): VaultWithStatus[] => {
-    const vaults = db.listVaults().map(inspectVaultStatus);
+  ipcMain.handle('vault:list', async (): Promise<VaultWithStatus[]> => {
+    const rawVaults = db.listVaults();
+    const vaults = await Promise.all(
+      rawVaults.map((v) => inspectVaultStatusAsync(v, { useCache: false }))
+    );
     for (const v of vaults) {
       lastLockStates.set(v.id, v.lockState);
       lastReadOnlyStates.set(v.id, Boolean(v.isReadOnlyMount));
@@ -444,24 +611,30 @@ function registerIpcHandlers(): void {
     const created = db.createVault(input);
     const withStatus = inspectVaultStatus(created);
     lastLockStates.set(withStatus.id, withStatus.lockState);
+    lastReadOnlyStates.set(withStatus.id, Boolean(withStatus.isReadOnlyMount));
     return withStatus;
   });
 
   ipcMain.handle('vault:update', (_evt, input: UpdateVaultInput): VaultWithStatus => {
     const updated = db.updateVault(input);
+    invalidateVaultStatusCache(updated.id);
     const withStatus = inspectVaultStatus(updated);
     lastLockStates.set(withStatus.id, withStatus.lockState);
+    lastReadOnlyStates.set(withStatus.id, Boolean(withStatus.isReadOnlyMount));
     return withStatus;
   });
 
-  ipcMain.handle('vault:remove', (_evt, vaultId: string): void => {
-    scanner.pause(vaultId);
+  ipcMain.handle('vault:remove', async (_evt, vaultId: string): Promise<void> => {
+    activeCloudAudits.get(vaultId)?.abort();
+    await scanner.pauseAndWait(vaultId);
+    revokeQueueReveal(vaultId);
     const mediaIds = db.listMediaIdsByVault(vaultId);
     db.removeVault(vaultId);
     removeRetainedManifestFile(appDataDir, vaultId);
-    const deletedThumbs = thumbStore.deleteMany(mediaIds);
+    const deletedThumbs = await thumbStore.deleteManyAsync(mediaIds);
     thumbStore.clearMemoryCache();
     db.vacuum();
+    invalidateVaultStatusCache(vaultId);
     lastLockStates.delete(vaultId);
     lastReadOnlyStates.delete(vaultId);
     safeLog.info('Vault', 'Removed vault and cleaned up encrypted artifacts', {
@@ -473,10 +646,11 @@ function registerIpcHandlers(): void {
     db.reorderVaults(orderedIds);
   });
 
-  ipcMain.handle('vault:refresh-status', (_evt, vaultId: string): VaultWithStatus => {
+  ipcMain.handle('vault:refresh-status', async (_evt, vaultId: string): Promise<VaultWithStatus> => {
     const vault = db.getVault(vaultId);
     if (!vault) throw new Error('Vault not found');
-    const withStatus = inspectVaultStatus(vault);
+    invalidateVaultStatusCache(vaultId);
+    const withStatus = await inspectVaultStatusAsync(vault, { useCache: false });
     handleLockTransition(withStatus);
     return withStatus;
   });
@@ -518,6 +692,10 @@ function registerIpcHandlers(): void {
     return result.filePaths;
   });
 
+  ipcMain.handle('vault:list-import-dirs', async (_evt, vaultId: string) => {
+    return listVaultImportDirectories(db, vaultId);
+  });
+
   ipcMain.handle(
     'vault:import-media',
     async (_evt, vaultId: string, sourcePaths: string[], targetSubDir?: string) => {
@@ -526,24 +704,20 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('shell:reveal-media', (_evt, vaultId: string, mediaId: string): boolean => {
-    const vault = db.getVault(vaultId);
-    const item = db.getMediaById(mediaId);
-    if (!vault || !item || item.vaultId !== vaultId) return false;
-    if (inspectVaultStatus(vault).lockState !== 'unlocked') return false;
-    const fullPath = path.join(vault.mountPointPath, item.relativePath);
-    if (!fs.existsSync(fullPath)) return false;
-    shell.showItemInFolder(fullPath);
+    const resolved = resolveUnlockedMediaPath(vaultId, mediaId);
+    if (!resolved) return false;
+    shell.showItemInFolder(resolved.fullPath);
     return true;
   });
 
   ipcMain.handle('shell:open-media', async (_evt, vaultId: string, mediaId: string): Promise<boolean> => {
-    const vault = db.getVault(vaultId);
-    const item = db.getMediaById(mediaId);
-    if (!vault || !item || item.vaultId !== vaultId) return false;
-    if (inspectVaultStatus(vault).lockState !== 'unlocked') return false;
-    const fullPath = path.join(vault.mountPointPath, item.relativePath);
-    if (!fs.existsSync(fullPath)) return false;
-    const err = await shell.openPath(fullPath);
+    const resolved = resolveUnlockedMediaPath(vaultId, mediaId);
+    if (!resolved) return false;
+    // Allowlist: only allow opening recognized safe media/document formats (never executables/scripts)
+    if (!classifyMediaExt(resolved.fileName)) {
+      return false;
+    }
+    const err = await shell.openPath(resolved.fullPath);
     return err === '';
   });
 
@@ -575,9 +749,13 @@ function registerIpcHandlers(): void {
     return scanner.getProgress(vaultId);
   });
 
-  ipcMain.handle('media:query', (_evt, options: MediaQueryOptions) => {
+  ipcMain.handle('media:query', async (_evt, options: MediaQueryOptions) => {
     const vault = db.getVault(options.vaultId);
-    if (!vault || inspectVaultStatus(vault).lockState !== 'unlocked') {
+    if (!vault) {
+      return { items: [], total: 0 };
+    }
+    const status = await inspectVaultStatusAsync(vault, { useCache: true });
+    if (status.lockState !== 'unlocked') {
       thumbStore.clearMemoryCache();
       return { items: [], total: 0 };
     }
@@ -588,7 +766,7 @@ function registerIpcHandlers(): void {
     return db.getVaultStats(vaultId);
   });
 
-  // M2: Favorites, Tags, Duplicates & Safe Trash Delete
+  // M2: Favorites, Tags & Duplicates
   ipcMain.handle('media:toggle-favorite', (_evt, mediaId: string) => {
     return db.toggleFavorite(mediaId);
   });
@@ -609,9 +787,11 @@ function registerIpcHandlers(): void {
     return db.setMediaTags(mediaId, tagIds);
   });
 
-  ipcMain.handle('media:duplicates', (_evt, vaultId: string) => {
+  ipcMain.handle('media:duplicates', async (_evt, vaultId: string) => {
     const vault = db.getVault(vaultId);
-    if (!vault || inspectVaultStatus(vault).lockState !== 'unlocked') {
+    if (!vault) return [];
+    const status = await inspectVaultStatusAsync(vault, { useCache: true });
+    if (status.lockState !== 'unlocked') {
       thumbStore.clearMemoryCache();
       return [];
     }
@@ -645,16 +825,16 @@ function registerIpcHandlers(): void {
     return db.listChangeBatches(vaultId);
   });
 
-  ipcMain.handle('batch:detail', (_evt, batchId: string) => {
+  ipcMain.handle('batch:detail', async (_evt, batchId: string) => {
     const summary = db.getChangeBatchSummary(batchId);
     if (!summary) return null;
     const vault = db.getVault(summary.vaultId);
-    const unlocked = Boolean(vault && inspectVaultStatus(vault).lockState === 'unlocked');
+    const status = vault ? await inspectVaultStatusAsync(vault, { useCache: true }) : null;
+    const unlocked = Boolean(status && status.lockState === 'unlocked');
     return db.getChangeBatchDetail(batchId, unlocked);
   });
 
   ipcMain.handle('batch:create', (_evt, vaultId: string) => {
-    // Strictly enforce quiescent locked state to prevent incomplete/missing cipher data
     return generateCipherChangeBatch(db, vaultId, { allowUnlocked: false });
   });
 
@@ -683,8 +863,8 @@ function registerIpcHandlers(): void {
     });
     if (result.canceled || !result.filePath) return null;
     assertExportPathOutsideVaults(result.filePath);
-    fs.writeFileSync(result.filePath, formatCipherManifestMarkdown(detail), 'utf8');
-    recentExportedPaths.add(result.filePath);
+    writeFileAtomicSync(result.filePath, formatCipherManifestMarkdown(detail), { mode: 0o600 });
+    trackExportedPath(result.filePath);
     return result.filePath;
   });
 
@@ -696,7 +876,7 @@ function registerIpcHandlers(): void {
       downloadsDir,
       assertExportPathOutsideVaults
     );
-    recentExportedPaths.add(result.stagingDir);
+    trackExportedPath(result.stagingDir);
     shell.showItemInFolder(result.stagingDir);
     return result;
   });
@@ -710,10 +890,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('shell:reveal-cipher-file', (_evt, vaultId: string, cipherRelPath: string): boolean => {
     const vault = db.getVault(vaultId);
     if (!vault) return false;
-    const root = path.resolve(vault.cipherRootPath);
-    const target = path.resolve(root, cipherRelPath);
-    if (!target.startsWith(root + path.sep) && target !== root) return false;
-    if (!fs.existsSync(target)) return false;
+    const target = resolveContainedRealPathSync(vault.cipherRootPath, cipherRelPath, {
+      requireExists: true,
+      rejectSymlink: true
+    });
+    if (!target) return false;
     shell.showItemInFolder(target);
     return true;
   });
@@ -741,7 +922,7 @@ function registerIpcHandlers(): void {
       {
         concurrency: settings.scanConcurrency,
         onProgress: (progress) => {
-          mainWindow?.webContents.send('verify:progress', progress);
+          safeSendToRenderer('verify:progress', progress);
         }
       }
     );
@@ -760,7 +941,7 @@ function registerIpcHandlers(): void {
         {
           concurrency: settings.scanConcurrency,
           onProgress: (progress) => {
-            mainWindow?.webContents.send('verify:progress', progress);
+            safeSendToRenderer('verify:progress', progress);
           }
         }
       );
@@ -779,7 +960,7 @@ function registerIpcHandlers(): void {
     const vault = db.getVault(vaultId);
     if (!vault) throw new Error('保险库不存在');
     const dateTag = new Date().toISOString().slice(0, 10);
-    const safeName = vault.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 32) || 'vault';
+    const safeName = sanitizeExportName(vault.name);
     const res = await dialog.showSaveDialog(mainWindow, {
       title: '导出保险库骨架急救包（仅含密文元数据，不含任何明文）',
       defaultPath: `${safeName}-skeleton-${dateTag}.mvskeleton`,
@@ -788,7 +969,7 @@ function registerIpcHandlers(): void {
     if (res.canceled || !res.filePath) return null;
     assertExportPathOutsideVaults(res.filePath);
     const exported = await exportVaultSkeletonBackup(db, vaultId, res.filePath);
-    recentExportedPaths.add(res.filePath);
+    trackExportedPath(res.filePath);
     return exported;
   });
 
@@ -809,8 +990,6 @@ function registerIpcHandlers(): void {
       return restoreVaultSkeletonBackup(db, vaultId, res.filePaths[0], options);
     }
   );
-
-  const activeCloudAudits = new Map<string, AbortController>();
 
   ipcMain.handle('verify:cloud-audit-plan', (_evt, vaultId: string, sampleCount = 6) => {
     return generateCloudAuditPlan(db, vaultId, sampleCount);
@@ -841,7 +1020,9 @@ function registerIpcHandlers(): void {
           concurrency: Math.max(4, settings.scanConcurrency),
           signal: controller.signal,
           onProgress: (progress) => {
-            mainWindow?.webContents.send('verify:cloud-audit-progress', progress);
+            if (activeCloudAudits.get(vaultId) === controller) {
+              safeSendToRenderer('verify:cloud-audit-progress', progress);
+            }
           }
         });
       } finally {
@@ -869,7 +1050,7 @@ function registerIpcHandlers(): void {
       return spotCheckUnlockedMedia(unlockedDir, sampleLimit, expectedHashes, {
         vaultId,
         onProgress: (progress) => {
-          mainWindow?.webContents.send('verify:spot-check-progress', progress);
+          safeSendToRenderer('verify:spot-check-progress', progress);
         }
       });
     }
@@ -894,6 +1075,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('db:export-backup', async (_evt, passphrase: string): Promise<string | null> => {
     if (!mainWindow) return null;
+    if (dbMaintenanceInProgress) {
+      throw new Error('数据库正在维护中，请稍后再试');
+    }
     const dateTag = new Date().toISOString().slice(0, 10);
     const res = await dialog.showSaveDialog(mainWindow, {
       title: '导出加密管理数据库备份',
@@ -902,13 +1086,16 @@ function registerIpcHandlers(): void {
     });
     if (res.canceled || !res.filePath) return null;
     assertExportPathOutsideVaults(res.filePath);
-    exportPortableEncryptedBackup(db, currentDbKeyHex, res.filePath, passphrase);
-    recentExportedPaths.add(res.filePath);
+    await exportPortableEncryptedBackup(db, currentDbKeyHex, res.filePath, passphrase);
+    trackExportedPath(res.filePath);
     return res.filePath;
   });
 
   ipcMain.handle('db:import-backup', async (_evt, passphrase: string): Promise<boolean> => {
     if (!mainWindow) return false;
+    if (dbMaintenanceInProgress) {
+      throw new Error('数据库正在维护中，请勿重复操作');
+    }
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择要导入的加密管理数据库备份 (.mvbackup)',
       properties: ['openFile'],
@@ -919,26 +1106,31 @@ function registerIpcHandlers(): void {
     const srcFile = res.filePaths[0];
     const safetyBackup = `${dbFilePath}.pre-import.bak`;
 
-    // Pause any running scans and safely close current DB
-    for (const v of db.listVaults()) {
-      scanner.pause(v.id);
+    dbMaintenanceInProgress = true;
+    stopVaultStatusMonitor();
+    for (const ctrl of activeCloudAudits.values()) {
+      ctrl.abort();
     }
+    activeCloudAudits.clear();
+    revokeQueueReveal();
+
+    // Pause and AWAIT all running scan workers before closing DB
+    await scanner.pauseAndWait();
     db.close();
     fs.copyFileSync(dbFilePath, safetyBackup);
 
     try {
-      importPortableEncryptedBackup(srcFile, passphrase, dbFilePath, currentDbKeyHex);
+      await importPortableEncryptedBackup(srcFile, passphrase, dbFilePath, currentDbKeyHex);
       db = new VaultDatabase(dbFilePath, currentDbKeyHex);
+      const restoredSettings = db.getSettings();
+      nativeTheme.themeSource = restoredSettings.themeMode;
       thumbStore.clearMemoryCache();
-      thumbStore.pruneOrphans(db.getAllMediaIdSet());
-      scanner = new PlainMediaScanner(db, thumbStore, {
-        concurrency: 3,
-        batchSize: 25,
-        onProgress: (progress) => {
-          mainWindow?.webContents.send('scan:progress', progress);
-        }
-      });
+      lastLockStates.clear();
+      lastReadOnlyStates.clear();
+      invalidateVaultStatusCache();
+      scanner = createScanner(restoredSettings.scanConcurrency);
       if (fs.existsSync(safetyBackup)) fs.unlinkSync(safetyBackup);
+      void thumbStore.pruneOrphansAsync(db.getAllMediaIdSet());
       return true;
     } catch (err) {
       // Restore previous DB cleanly on failure (e.g. wrong passphrase)
@@ -947,14 +1139,13 @@ function registerIpcHandlers(): void {
         fs.unlinkSync(safetyBackup);
       }
       db = new VaultDatabase(dbFilePath, currentDbKeyHex);
-      scanner = new PlainMediaScanner(db, thumbStore, {
-        concurrency: 3,
-        batchSize: 25,
-        onProgress: (progress) => {
-          mainWindow?.webContents.send('scan:progress', progress);
-        }
-      });
+      const prevSettings = db.getSettings();
+      nativeTheme.themeSource = prevSettings.themeMode;
+      scanner = createScanner(prevSettings.scanConcurrency);
       throw err;
+    } finally {
+      dbMaintenanceInProgress = false;
+      startVaultStatusMonitor();
     }
   });
 
@@ -1030,8 +1221,11 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('offload:queue-execute', async (_evt, vaultId: string) => {
+    const allowReveal = isQueueRevealActive(vaultId);
     try {
-      return await executeOffloadQueue(db, thumbStore, appDataDir, vaultId);
+      return await executeOffloadQueue(db, thumbStore, appDataDir, vaultId, {
+        allowLockedPlainReveal: allowReveal
+      });
     } finally {
       revokeQueueReveal(vaultId);
     }
@@ -1061,7 +1255,7 @@ function registerIpcHandlers(): void {
     const vault = db.getVault(vaultId);
     if (!vault) throw new Error('保险库不存在');
     const dateTag = new Date().toISOString().slice(0, 10);
-    const safeName = vault.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 32) || 'vault';
+    const safeName = sanitizeExportName(vault.name);
     const res = await dialog.showSaveDialog(mainWindow, {
       title: '导出确定保存文件清单（含活跃与云端归档，不含彻底删除项，零明文）',
       defaultPath: `${safeName}-retained-manifest-${dateTag}.json`,
@@ -1070,7 +1264,7 @@ function registerIpcHandlers(): void {
     if (res.canceled || !res.filePath) return null;
     assertExportPathOutsideVaults(res.filePath);
     exportRetainedManifestToPath(db, appDataDir, vaultId, res.filePath);
-    recentExportedPaths.add(res.filePath);
+    trackExportedPath(res.filePath);
     return res.filePath;
   });
 
@@ -1090,10 +1284,10 @@ function registerIpcHandlers(): void {
     return thumbStore.clearMemoryCache();
   });
 
-  ipcMain.handle('app:open-data-dir', () => {
+  ipcMain.handle('app:open-data-dir', async (): Promise<boolean> => {
     if (!fs.existsSync(appDataDir)) return false;
-    shell.openPath(appDataDir);
-    return true;
+    const err = await shell.openPath(appDataDir);
+    return err === '';
   });
 
   ipcMain.handle('app:info', () => ({
@@ -1112,67 +1306,120 @@ function handleLockTransition(vaultStatus: VaultWithStatus): void {
     lastReadOnlyStates.set(vaultStatus.id, nextReadOnly);
     if (prevLock !== vaultStatus.lockState && vaultStatus.lockState !== 'unlocked') {
       scanner.pause(vaultStatus.id);
-      thumbStore.clearMemoryCache();
+      revokeQueueReveal(vaultStatus.id);
       safeLog.info('VaultMonitor', 'Vault locked; hid gallery and purged memory cache', {
         vaultId: vaultStatus.id
       });
     }
-    mainWindow?.webContents.send('vault:status-changed', vaultStatus);
+    safeSendToRenderer('vault:status-changed', vaultStatus);
+  }
+}
+
+function stopVaultStatusMonitor(): void {
+  if (statusPollTimer) {
+    clearInterval(statusPollTimer);
+    statusPollTimer = null;
   }
 }
 
 function startVaultStatusMonitor(): void {
+  stopVaultStatusMonitor();
   statusPollTimer = setInterval(() => {
-    const vaults = db.listVaults();
-    for (const v of vaults) {
-      handleLockTransition(inspectVaultStatus(v));
-    }
+    if (statusPollInFlight || dbMaintenanceInProgress) return;
+    statusPollInFlight = true;
+    void (async () => {
+      try {
+        const vaults = db.listVaults();
+        for (const v of vaults) {
+          if (dbMaintenanceInProgress) break;
+          const status = await inspectVaultStatusAsync(v, { useCache: false });
+          handleLockTransition(status);
+        }
+      } catch {
+        // ignore transient poll errors
+      } finally {
+        statusPollInFlight = false;
+      }
+    })();
   }, 3000);
 }
 
-app.whenReady().then(() => {
-  applyMacAppBranding();
-
-  appDataDir = path.join(app.getPath('userData'), 'vault-data');
-  const keyStore = new KeyStore(appDataDir, safeStorage);
-  const keys = keyStore.getOrCreateKeys();
-
-  dbFilePath = path.join(appDataDir, 'index.db');
-  currentDbKeyHex = keys.dbKeyHex;
-  db = new VaultDatabase(dbFilePath, currentDbKeyHex);
-  const initialSettings = db.getSettings();
-  nativeTheme.themeSource = initialSettings.themeMode;
-  thumbStore = new EncryptedThumbnailStore(path.join(appDataDir, 'thumbs'), keys.thumbnailKey);
-  thumbStore.pruneOrphans(db.getAllMediaIdSet());
-  scanner = new PlainMediaScanner(db, thumbStore, {
-    concurrency: initialSettings.scanConcurrency,
-    batchSize: 25,
-    onProgress: (progress) => {
-      mainWindow?.webContents.send('scan:progress', progress);
+if (gotSingleInstanceLock) {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
     }
   });
 
-  registerProtocols();
-  registerIpcHandlers();
-  createWindow();
-  startVaultStatusMonitor();
-
-  app.on('activate', () => {
+  app.whenReady().then(() => {
     applyMacAppBranding();
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+    cleanupHeicTempDir();
+    configureContentSecurityPolicy();
+
+    appDataDir = path.join(app.getPath('userData'), 'vault-data');
+    const keyStore = new KeyStore(appDataDir, safeStorage);
+    const keys = keyStore.getOrCreateKeys();
+
+    dbFilePath = path.join(appDataDir, 'index.db');
+    currentDbKeyHex = keys.dbKeyHex;
+    db = new VaultDatabase(dbFilePath, currentDbKeyHex);
+    const initialSettings = db.getSettings();
+    nativeTheme.themeSource = initialSettings.themeMode;
+    thumbStore = new EncryptedThumbnailStore(path.join(appDataDir, 'thumbs'), keys.thumbnailKey);
+    scanner = createScanner(initialSettings.scanConcurrency);
+
+    registerProtocols();
+    registerIpcHandlers();
+    createWindow();
+    startVaultStatusMonitor();
+
+    // Defer orphan thumbnail cleanup until after window creation so cold startup stays snappy
+    setTimeout(() => {
+      if (!dbMaintenanceInProgress) {
+        void thumbStore.pruneOrphansAsync(db.getAllMediaIdSet());
+      }
+    }, 2000).unref();
+
+    // Revoke Touch ID temporary reveal & purge decrypted RAM cache on macOS screen lock / sleep
+    powerMonitor.on('lock-screen', () => revokeQueueReveal());
+    powerMonitor.on('suspend', () => revokeQueueReveal());
+
+    app.on('activate', () => {
+      applyMacAppBranding();
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+
+  app.on('before-quit', () => {
+    stopVaultStatusMonitor();
+    for (const ctrl of activeCloudAudits.values()) {
+      ctrl.abort();
+    }
+    activeCloudAudits.clear();
+    if (db) {
+      try {
+        for (const v of db.listVaults()) {
+          scanner?.pause(v.id);
+        }
+      } catch {
+        // ignore if db already closed
+      }
+    }
+    revokeQueueReveal();
+    cleanupHeicTempDir();
+    try {
+      db?.close();
+    } catch {
+      // ignore
     }
   });
-});
 
-app.on('before-quit', () => {
-  if (statusPollTimer) clearInterval(statusPollTimer);
-  thumbStore?.clearMemoryCache();
-  db?.close();
-});
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+}

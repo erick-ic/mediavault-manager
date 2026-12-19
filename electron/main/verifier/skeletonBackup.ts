@@ -1,16 +1,26 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import type { SkeletonExportResult, SkeletonRestoreResult } from '../../../shared/types';
 import { isCriticalCipherMeta } from '../scanner/cipherMeta';
 import { shouldIgnoreEntry } from '../scanner/mediaProcessor';
+import { sha256Buffer } from '../security/crypto';
 import { safeLog } from '../security/logger';
+import {
+  isPathOverlapRealSync,
+  resolveContainedRealPathSync,
+  writeFileAtomicAsync
+} from '../security/pathGuard';
 import type { VaultDatabase } from '../storage/database';
 import { inspectVaultStatus } from '../vault/vaultManager';
 
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
+
 const SKELETON_MAGIC = Buffer.from('MVSK01', 'ascii'); // 6 bytes
+const MAX_SKELETON_ARCHIVE_BYTES = 50 * 1024 * 1024; // 50 MB compressed cap
+const MAX_SKELETON_DECOMPRESSED_BYTES = 200 * 1024 * 1024; // 200 MB decompressed cap (prevents gzip bomb)
 
 interface SkeletonEntryPayload {
   relPath: string;
@@ -26,14 +36,10 @@ interface SkeletonArchivePayload {
   entries: SkeletonEntryPayload[];
 }
 
-function sha256Buffer(buf: Buffer): string {
-  return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
 /**
  * Exports all critical Cryptomator vault metadata files (`vault.cryptomator`,
- * `masterkey.cryptomator`, `dir.c9r`, `dirid.c9r`, `name.c9s`, `symlink.c9r`)
- * into a compact, integrity-verified `.mvskeleton` archive (zero plaintext).
+ * `masterkey.cryptomator`, `masterkey.cryptomator.*.bkup`, `dir.c9r`, `dirid.c9r`,
+ * `name.c9s`, `symlink.c9r`) into a compact, integrity-verified `.mvskeleton` archive (zero plaintext).
  */
 export async function exportVaultSkeletonBackup(
   db: VaultDatabase,
@@ -80,11 +86,10 @@ export async function exportVaultSkeletonBackup(
     entries
   };
 
-  const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'), { level: 9 });
+  const compressed = await gzipAsync(Buffer.from(JSON.stringify(payload), 'utf8'), { level: 9 });
   const finalBytes = Buffer.concat([SKELETON_MAGIC, compressed]);
 
-  fs.mkdirSync(path.dirname(destFilePath), { recursive: true });
-  fs.writeFileSync(destFilePath, finalBytes, { mode: 0o600 });
+  await writeFileAtomicAsync(destFilePath, finalBytes, { mode: 0o600 });
 
   safeLog.info('SkeletonBackup', 'Exported vault skeleton backup', {
     vaultId,
@@ -105,8 +110,11 @@ export async function exportVaultSkeletonBackup(
 /**
  * Restores a `.mvskeleton` archive into a target cipher directory (defaults to the vault's
  * cipher root when locked, or an external isolated directory).
- * Every entry's SHA-256 is verified before writing. Existing files are skipped unless
- * `overwriteExisting` is explicitly enabled.
+ * Enforces:
+ * - Gzip bomb protection (size cap + maxOutputLength)
+ * - Strict `isCriticalCipherMeta(entry.relPath)` allowlist (cannot write arbitrary non-meta files)
+ * - Symlink & dangling-symlink rejection via `resolveContainedRealPathSync`
+ * - Atomic per-file writes via `writeFileAtomicAsync`
  */
 export async function restoreVaultSkeletonBackup(
   db: VaultDatabase,
@@ -118,37 +126,50 @@ export async function restoreVaultSkeletonBackup(
   if (!vault) throw new Error('保险库不存在');
 
   const resolvedTarget = path.resolve(options?.targetDir || vault.cipherRootPath);
-  const liveCipherRoot = path.resolve(vault.cipherRootPath);
-  const restoringIntoLiveVault =
-    resolvedTarget === liveCipherRoot ||
-    resolvedTarget.startsWith(liveCipherRoot + path.sep) ||
-    liveCipherRoot.startsWith(resolvedTarget + path.sep);
 
-  if (restoringIntoLiveVault) {
-    const status = inspectVaultStatus(vault);
-    if (status.lockState !== 'locked') {
-      throw new Error('安全限制：只有在保险库处于锁定（静止态）时才允许恢复骨架到当前保险库');
+  // Check overlap against ALL registered vaults' cipher roots and mount points
+  for (const v of db.listVaults()) {
+    if (v.mountPointPath && isPathOverlapRealSync(resolvedTarget, v.mountPointPath)) {
+      throw new Error('安全限制：不允许将骨架急救包直接恢复到保险库的明文挂载目录');
+    }
+    if (v.cipherRootPath && isPathOverlapRealSync(resolvedTarget, v.cipherRootPath)) {
+      const vStatus = inspectVaultStatus(v);
+      if (vStatus.lockState !== 'locked') {
+        throw new Error(
+          `安全限制：目标路径与保险库「${v.name}」密文目录重叠，只有在保险库处于锁定（静止态）时才允许恢复`
+        );
+      }
     }
   }
 
+  const srcStat = await fsPromises.stat(srcFilePath);
+  if (!srcStat.isFile() || srcStat.size > MAX_SKELETON_ARCHIVE_BYTES) {
+    throw new Error('骨架急救包文件过大或不是常规文件，已拒绝解析');
+  }
+
   const raw = await fsPromises.readFile(srcFilePath);
-  if (raw.length <= SKELETON_MAGIC.length || !raw.subarray(0, SKELETON_MAGIC.length).equals(SKELETON_MAGIC)) {
+  if (
+    raw.length <= SKELETON_MAGIC.length ||
+    !raw.subarray(0, SKELETON_MAGIC.length).equals(SKELETON_MAGIC)
+  ) {
     throw new Error('不是有效的 MediaVault 骨架急救包文件（.mvskeleton）');
   }
 
   let payload: SkeletonArchivePayload;
   try {
-    const decompressed = zlib.gunzipSync(raw.subarray(SKELETON_MAGIC.length));
+    const decompressed = await gunzipAsync(raw.subarray(SKELETON_MAGIC.length), {
+      maxOutputLength: MAX_SKELETON_DECOMPRESSED_BYTES
+    });
     payload = JSON.parse(decompressed.toString('utf8')) as SkeletonArchivePayload;
   } catch {
-    throw new Error('骨架急救包已损坏或格式无法解析');
+    throw new Error('骨架急救包已损坏、体积超限或格式无法解析');
   }
 
   if (!payload || payload.formatVersion !== 1 || !Array.isArray(payload.entries)) {
     throw new Error('骨架急救包版本不受支持或内容无效');
   }
 
-  fs.mkdirSync(resolvedTarget, { recursive: true });
+  await fsPromises.mkdir(resolvedTarget, { recursive: true });
 
   const overwriteExisting = Boolean(options?.overwriteExisting);
   let restoredCount = 0;
@@ -157,7 +178,23 @@ export async function restoreVaultSkeletonBackup(
   let corruptedInArchiveCount = 0;
 
   for (const entry of payload.entries) {
-    if (!entry.relPath || typeof entry.contentBase64 !== 'string') {
+    if (
+      !entry ||
+      typeof entry.relPath !== 'string' ||
+      !entry.relPath ||
+      entry.relPath.includes('\0') ||
+      entry.relPath.includes('\\') ||
+      entry.relPath.split('/').some((seg) => seg === '..' || seg === '.') ||
+      typeof entry.contentBase64 !== 'string' ||
+      typeof entry.size !== 'number' ||
+      typeof entry.sha256 !== 'string'
+    ) {
+      corruptedInArchiveCount += 1;
+      continue;
+    }
+
+    // Strict allowlist: skeleton restore may ONLY restore genuine Cryptomator critical metadata files
+    if (!isCriticalCipherMeta(entry.relPath)) {
       corruptedInArchiveCount += 1;
       continue;
     }
@@ -168,20 +205,36 @@ export async function restoreVaultSkeletonBackup(
       continue;
     }
 
-    const targetFullPath = path.resolve(resolvedTarget, entry.relPath);
-    if (!targetFullPath.startsWith(resolvedTarget + path.sep)) {
+    // Realpath + symlink / dangling-symlink rejection
+    const targetFullPath = resolveContainedRealPathSync(resolvedTarget, entry.relPath, {
+      rejectSymlink: true
+    });
+    if (!targetFullPath) {
       corruptedInArchiveCount += 1;
       continue;
     }
 
-    const exists = fs.existsSync(targetFullPath);
+    let exists = false;
+    try {
+      const lst = await fsPromises.lstat(targetFullPath);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        corruptedInArchiveCount += 1;
+        continue;
+      }
+      exists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        corruptedInArchiveCount += 1;
+        continue;
+      }
+    }
+
     if (exists && !overwriteExisting) {
       skippedExistsCount += 1;
       continue;
     }
 
-    fs.mkdirSync(path.dirname(targetFullPath), { recursive: true });
-    fs.writeFileSync(targetFullPath, buf);
+    await writeFileAtomicAsync(targetFullPath, buf);
 
     if (exists) {
       overwrittenCount += 1;
@@ -225,6 +278,7 @@ async function collectCriticalMetaFiles(
 
   for (const entry of entries) {
     if (shouldIgnoreEntry(entry.name)) continue;
+    if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
       await collectCriticalMetaFiles(rootDir, fullPath, out);

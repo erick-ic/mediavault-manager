@@ -35,6 +35,7 @@ import {
   X
 } from 'lucide-react';
 import type {
+  ImportMediaResult,
   MappingSyncResult,
   MediaFilterCategory,
   MediaItem,
@@ -47,8 +48,9 @@ import type {
   VaultWithStatus
 } from '@shared/types';
 import { formatBytes, formatDateTime, formatDuration } from '../utils/format';
-import { useEscClose } from '../utils/escManager';
+import { ESC_PRIORITY, useEscClose } from '../utils/escManager';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ImportMediaModal } from './ImportMediaModal';
 import { MediaPreviewModal } from './MediaPreviewModal';
 
 interface MediaLibraryViewProps {
@@ -62,6 +64,8 @@ interface MediaLibraryViewProps {
   onConsumeFocusMedia?: () => void;
   total: number;
   loading: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   search: string;
   sortBy: MediaSortBy;
   sortOrder: SortOrder;
@@ -72,7 +76,7 @@ interface MediaLibraryViewProps {
   isScanning: boolean;
   syncSpinning: boolean;
   showPauseBtn: boolean;
-  onStartScan: () => void;
+  onStartScan: () => void | Promise<unknown>;
   onPauseScan: () => void;
   onRevealInFinder: (item: MediaItem) => void;
   onToggleFavorite: (mediaId: string) => Promise<void>;
@@ -118,6 +122,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onConsumeFocusMedia,
   total,
   loading,
+  loadingMore = false,
+  onLoadMore,
   search,
   sortBy,
   sortOrder,
@@ -167,35 +173,35 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [pendingDeleteLocalIds, setPendingDeleteLocalIds] = useState<string[] | null>(null);
   const [pendingDeleteCloudIds, setPendingDeleteCloudIds] = useState<string[] | null>(null);
   const [deletingAction, setDeletingAction] = useState(false);
-  const [importing, setImporting] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
   const [batchFeedback, setBatchFeedback] = useState<{
     text: string;
     showQueueLink?: boolean;
   } | null>(null);
 
-  useEscClose(Boolean(selectedId), () => setSelectedId(null));
-  useEscClose(Boolean(downloadGuide), () => setDownloadGuide(null));
-  useEscClose(showBatchDownloadModal, () => setShowBatchDownloadModal(false));
+  useEscClose(Boolean(selectedId), () => setSelectedId(null), false, ESC_PRIORITY.PANEL);
+  useEscClose(Boolean(downloadGuide), () => setDownloadGuide(null), false, ESC_PRIORITY.MODAL);
+  useEscClose(showBatchDownloadModal, () => setShowBatchDownloadModal(false), false, ESC_PRIORITY.MODAL);
 
-  // Reset folder & format filter only when switching to a completely different vault
+  // Reset folder when switching vaults
   useEffect(() => {
     setCurrentFolder('');
-    setFormatFilter('all');
-    setBatchFeedback(null);
   }, [vault.id]);
 
-  // Clear cross-category multi-selection & stale notices when switching category or tag
+  // Reset format filter, cross-category multi-selection & stale notices when switching vault, category, or tag
   useEffect(() => {
+    setFormatFilter('all');
     setCheckedMediaIds(new Set());
     setCheckedMissingIds(new Set());
     setMultiSelectMode(false);
     setBatchFeedback(null);
-  }, [category, activeTag?.id]);
+  }, [vault.id, category, activeTag?.id]);
 
-  // Immediately dismiss preview modal when vault locks so it never reappears on unlock
+  // Immediately dismiss preview & import modals when vault locks so they never reappear on unlock
   useEffect(() => {
     if (vault.lockState !== 'unlocked') {
       setPreviewId(null);
+      setShowImportModal(false);
     }
   }, [vault.lockState]);
 
@@ -203,7 +209,10 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   useEffect(() => {
     if (!focusMediaId || loading) return;
     const target = items.find((i) => i.id === focusMediaId);
-    if (!target) return;
+    if (!target) {
+      onConsumeFocusMedia?.();
+      return;
+    }
 
     setFormatFilter('all');
     if (browseMode === 'folder') {
@@ -332,13 +341,6 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const isCloudArchivedView = category === 'cloud_archived' && !activeTag;
   const isRecoverySelectionView = isMissingView || isCloudArchivedView;
 
-  useEffect(() => {
-    setCheckedMediaIds(new Set());
-    setCheckedMissingIds(new Set());
-    setMultiSelectMode(false);
-    setBatchFeedback(null);
-  }, [vault.id, category, activeTag?.id]);
-
   const toggleMissingCheck = (id: string) => {
     setCheckedMissingIds((prev) => {
       const next = new Set(prev);
@@ -363,50 +365,35 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     return items.filter((i) => checkedMissingIds.has(i.id));
   }, [isRecoverySelectionView, checkedMissingIds, items]);
 
-  const handleImportMedia = async () => {
+  const handleOpenImportModal = () => {
     if (vault.isReadOnlyMount) {
       setBatchFeedback({
         text: '当前保险库为「只读挂载」模式，无法写入文件。请先在 Cryptomator 中锁定、取消勾选「只读模式」并重新解锁后再导入。'
       });
       return;
     }
+    setShowImportModal(true);
+  };
 
-    try {
-      const targetSubDir = browseMode === 'folder' ? currentFolder : '';
-      const destLabel = targetSubDir ? `/${targetSubDir}` : '保险库根目录';
-      const picked = await window.mediaVault.pickImportMediaFiles(
-        `选择要导入到「${destLabel}」的文件或文件夹`
-      );
-      if (picked.length === 0) return;
+  const handleImportCompleted = (res: ImportMediaResult, destLabel: string) => {
+    const extras: string[] = [];
+    if (res.renamedCount > 0) extras.push(`重名自动编号 ${res.renamedCount} 个`);
+    if (res.skippedDuplicateCount > 0) extras.push(`跳过已存在重复 ${res.skippedDuplicateCount} 个`);
+    if (res.skippedIgnoredCount > 0) extras.push(`已过滤系统隐藏文件 ${res.skippedIgnoredCount} 个`);
+    if (res.failedCount > 0) {
+      extras.push(`失败 ${res.failedCount} 个${res.firstError ? `：${res.firstError}` : ''}`);
+    }
+    const extraText = extras.length > 0 ? `（${extras.join('，')}）` : '';
 
-      setImporting(true);
-      setBatchFeedback(null);
-      const res = await window.mediaVault.importFilesToVault(vault.id, picked, targetSubDir);
-      const extras: string[] = [];
-      if (res.renamedCount > 0) extras.push(`重名自动编号 ${res.renamedCount} 个`);
-      if (res.skippedDuplicateCount > 0) extras.push(`跳过已存在重复 ${res.skippedDuplicateCount} 个`);
-      if (res.skippedIgnoredCount > 0) extras.push(`已过滤系统隐藏文件 ${res.skippedIgnoredCount} 个`);
-      if (res.failedCount > 0) {
-        extras.push(`失败 ${res.failedCount} 个${res.firstError ? `：${res.firstError}` : ''}`);
-      }
-      const extraText = extras.length > 0 ? `（${extras.join('，')}）` : '';
-
-      if (res.importedCount > 0) {
-        setBatchFeedback({
-          text: `已直接导入 ${res.importedCount} 个文件（约 ${formatBytes(res.totalBytes)}）到「${destLabel}」${extraText}，未经过 Finder，不产生 .DS_Store，正在自动刷新图库索引...`
-        });
-        onStartScan();
-      } else {
-        setBatchFeedback({
-          text: `本次未新增导入文件${extraText || '（未发现可导入的文件）'}。`
-        });
-      }
-    } catch (err) {
+    if (res.importedCount > 0) {
       setBatchFeedback({
-        text: err instanceof Error ? err.message : '导入文件失败，请重试'
+        text: `已直接导入 ${res.importedCount} 个文件（约 ${formatBytes(res.totalBytes)}）到「${destLabel}」${extraText}，未经过 Finder，不产生 .DS_Store，正在自动刷新图库索引...`
       });
-    } finally {
-      setImporting(false);
+      void onStartScan();
+    } else {
+      setBatchFeedback({
+        text: `本次未新增导入文件${extraText || '（未发现可导入的文件）'}。`
+      });
     }
   };
 
@@ -622,23 +609,17 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             {!isRecoverySelectionView && (
               <button
                 type="button"
-                disabled={importing || isScanning}
-                onClick={() => void handleImportMedia()}
+                disabled={isScanning}
+                onClick={handleOpenImportModal}
                 title={
                   vault.isReadOnlyMount
                     ? '当前为只读挂载，请先在 Cryptomator 取消只读模式并重新解锁后再导入'
-                    : browseMode === 'folder' && currentFolder
-                      ? `直接导入文件或文件夹到当前目录（/${currentFolder}），绕过 Finder 避免产生 .DS_Store`
-                      : '直接导入文件或文件夹到保险库根目录，绕过 Finder 避免产生 .DS_Store'
+                    : '选择目标子目录（支持已有目录或自动新建）并导入文件，绕过 Finder 避免产生 .DS_Store'
                 }
                 className={`btn-base btn-secondary ${vault.isReadOnlyMount ? 'opacity-70' : ''}`}
               >
-                {importing ? (
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Upload className="h-3.5 w-3.5" />
-                )}
-                {importing ? '导入中...' : '导入文件'}
+                <Upload className="h-3.5 w-3.5" />
+                导入文件
               </button>
             )}
 
@@ -672,10 +653,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setMultiSelectMode((prev) => {
-                    if (prev) setCheckedMediaIds(new Set());
-                    return !prev;
-                  });
+                  if (multiSelectMode) {
+                    setMultiSelectMode(false);
+                    setCheckedMediaIds(new Set());
+                  } else {
+                    setMultiSelectMode(true);
+                  }
                 }}
                 className="btn-base btn-secondary"
               >
@@ -1118,7 +1101,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             <img
                               src={`mv-thumb://${item.id}`}
                               alt={item.fileName}
-                              loading="lazy"
+                              loading="lazy" decoding="async"
                               className={`h-full w-full object-cover ${
                                 item.storageTier === 'cloud_archived' ? 'opacity-80' : ''
                               }`}
@@ -1283,7 +1266,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             key={pid}
                             src={`mv-thumb://${pid}`}
                             alt={folder.name}
-                            loading="lazy"
+                            loading="lazy" decoding="async"
                             className="h-full w-full rounded-[5px] object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                           />
                         ))}
@@ -1328,7 +1311,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         <img
                           src={`mv-thumb://${item.id}`}
                           alt={item.fileName}
-                          loading="lazy"
+                          loading="lazy" decoding="async"
                           className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${
                             item.storageTier === 'cloud_archived' ? 'opacity-80' : ''
                           }`}
@@ -1467,6 +1450,29 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {!loading && items.length < total && onLoadMore && (
+            <div className="mt-5 flex flex-col items-center gap-1.5 pb-4">
+              <div className="text-[11px] text-slate-500">
+                已加载 {items.length} / {total} 项媒体文件
+              </div>
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={onLoadMore}
+                className="btn-base btn-secondary px-4"
+              >
+                {loadingMore ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    正在加载更多…
+                  </>
+                ) : (
+                  `加载更多（剩余 ${total - items.length} 项）`
+                )}
+              </button>
             </div>
           )}
         </div>
@@ -2317,6 +2323,15 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           }
         }}
       />
+
+      {showImportModal && (
+        <ImportMediaModal
+          vault={vault}
+          initialSubDir={browseMode === 'folder' ? currentFolder : ''}
+          onClose={() => setShowImportModal(false)}
+          onImported={handleImportCompleted}
+        />
+      )}
 
       {previewIndex >= 0 && visibleFiles[previewIndex] && (
         <MediaPreviewModal

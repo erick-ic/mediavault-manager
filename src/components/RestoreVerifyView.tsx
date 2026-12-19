@@ -42,6 +42,7 @@ import type {
 } from '@shared/types';
 import { formatBytes, formatDateTime } from '../utils/format';
 import { renderHighlightedGuideText } from '../utils/highlightUiRefs';
+import { useTransientFlag } from '../utils/useTransientFlag';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface RestoreVerifyViewProps {
@@ -49,7 +50,7 @@ interface RestoreVerifyViewProps {
   spotCheckSampleLimit: number;
   initialTab?: VerifyTabKey | null;
   onConsumeInitialTab?: () => void;
-  onRebuildIndex: () => void;
+  onRebuildIndex: () => void | Promise<unknown>;
   onDatabaseImported: () => Promise<void>;
   onBusyChange?: (busy: boolean) => void;
 }
@@ -283,7 +284,9 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
   }, []);
   const [confirmDialog, setConfirmDialog] = useState<'rebuild' | 'import_db' | null>(null);
   const [placeResult, setPlaceResult] = useState<AutoPlaceCipherResult | null>(null);
-  const [copiedIssuePath, setCopiedIssuePath] = useState<string | null>(null);
+  const { value: copiedIssuePath, trigger: triggerCopiedPath } = useTransientFlag<string>(1600);
+  const auditPlanSeqRef = React.useRef(0);
+  const dataLoadSeqRef = React.useRef(0);
   const [notice, setNotice] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -328,22 +331,28 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
 
   const loadCloudAuditPlan = useCallback(
     async (withMinSpin = false) => {
+      const reqId = ++auditPlanSeqRef.current;
       setCloudAuditLoading(true);
       try {
         const [plan] = await Promise.all([
           window.mediaVault.getCloudAuditPlan(vault.id, 6),
           withMinSpin ? new Promise((r) => setTimeout(r, 550)) : Promise.resolve()
         ]);
+        if (auditPlanSeqRef.current !== reqId) return;
         setCloudAuditPlan(plan);
       } finally {
-        setCloudAuditLoading(false);
+        if (auditPlanSeqRef.current === reqId) {
+          setCloudAuditLoading(false);
+        }
       }
     },
     [vault.id]
   );
 
   const loadData = useCallback(async () => {
+    const reqId = ++dataLoadSeqRef.current;
     const snaps = await window.mediaVault.listConfirmedSnapshots(vault.id);
+    if (dataLoadSeqRef.current !== reqId) return;
     setSnapshots(snaps);
     setSelectedSnapshotId((prev) =>
       prev && snaps.some((s) => s.snapshotId === prev) ? prev : snaps[0]?.snapshotId ?? ''
@@ -859,14 +868,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                                     onClick={async () => {
                                       const key = `meta:${meta.cipherRelPath}`;
                                       await navigator.clipboard.writeText(meta.cipherRelPath);
-                                      setCopiedIssuePath(key);
-                                      setTimeout(
-                                        () =>
-                                          setCopiedIssuePath((prev) =>
-                                            prev === key ? null : prev
-                                          ),
-                                        1800
-                                      );
+                                      triggerCopiedPath(key, 1800);
                                     }}
                                     className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 hover:bg-slate-50"
                                   >
@@ -938,8 +940,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                         type="button"
                         onClick={async () => {
                           await navigator.clipboard.writeText(item.fileName);
-                          setCopiedIssuePath(`audit:${item.cipherRelPath}`);
-                          setTimeout(() => setCopiedIssuePath(null), 1600);
+                          triggerCopiedPath(`audit:${item.cipherRelPath}`, 1600);
                         }}
                         className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                       >
@@ -1316,8 +1317,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                                 .map((i) => i.sourceFileName)
                                 .join('\n');
                               await navigator.clipboard.writeText(names);
-                              setCopiedIssuePath('cloud-del-all');
-                              setTimeout(() => setCopiedIssuePath(null), 1800);
+                              triggerCopiedPath('cloud-del-all', 1800);
                             }}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                           >
@@ -1400,8 +1400,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                                     type="button"
                                     onClick={async () => {
                                       await navigator.clipboard.writeText(it.sourceFileName);
-                                      setCopiedIssuePath(`cdel:${it.sourceFileName}:${idx}`);
-                                      setTimeout(() => setCopiedIssuePath(null), 1600);
+                                      triggerCopiedPath(`cdel:${it.sourceFileName}:${idx}`, 1600);
                                     }}
                                     className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10.5px] text-slate-600 hover:bg-slate-50"
                                   >
@@ -1883,8 +1882,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                               type="button"
                               onClick={async () => {
                                 await navigator.clipboard.writeText(row.cipherRelPath);
-                                setCopiedIssuePath(row.cipherRelPath);
-                                setTimeout(() => setCopiedIssuePath(null), 1600);
+                                triggerCopiedPath(row.cipherRelPath, 1600);
                               }}
                               className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50"
                             >
@@ -1936,8 +1934,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                           .join('\n');
                         if (!paths) return;
                         await navigator.clipboard.writeText(paths);
-                        setCopiedIssuePath('__ALL__');
-                        setTimeout(() => setCopiedIssuePath(null), 1600);
+                        triggerCopiedPath('__ALL__', 1600);
                       }}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                     >
@@ -2058,8 +2055,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                           type="button"
                           onClick={async () => {
                             await navigator.clipboard.writeText(iss.cipherRelPath);
-                            setCopiedIssuePath(`topo:${iss.cipherRelPath}`);
-                            setTimeout(() => setCopiedIssuePath(null), 1600);
+                            triggerCopiedPath(`topo:${iss.cipherRelPath}`, 1600);
                           }}
                           className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50"
                         >
@@ -2459,15 +2455,17 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
         confirmLabel="确认重建全量索引"
         busy={rebuildSpinning}
         busyLabel="正在启动重建..."
-        onCancel={() => setConfirmDialog(null)}
+        onCancel={() => {
+          if (!rebuildSpinning) setConfirmDialog(null);
+        }}
         onConfirm={async () => {
-          setConfirmDialog(null);
           setRebuildSpinning(true);
           try {
             await Promise.all([
               Promise.resolve(onRebuildIndex()),
               new Promise((r) => setTimeout(r, 600))
             ]);
+            setConfirmDialog(null);
           } finally {
             setRebuildSpinning(false);
           }
@@ -2486,10 +2484,12 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
         confirmLabel="选择备份文件并还原"
         busy={dbBusy}
         busyLabel="正在导入还原..."
-        onCancel={() => setConfirmDialog(null)}
+        onCancel={() => {
+          if (!dbBusy) setConfirmDialog(null);
+        }}
         onConfirm={async () => {
-          setConfirmDialog(null);
           await handleImportDb();
+          setConfirmDialog(null);
         }}
       />
     </div>

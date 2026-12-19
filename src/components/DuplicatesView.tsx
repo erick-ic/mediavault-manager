@@ -18,7 +18,7 @@ interface DuplicatesViewProps {
   groups: DuplicateGroup[];
   loading: boolean;
   onRefreshStatus: () => Promise<VaultWithStatus | null>;
-  onRefreshDuplicates: () => void;
+  onRefreshDuplicates: () => void | Promise<unknown>;
   onRevealInFinder: (item: MediaItem) => void;
   onQueueDelete: (mediaIds: string[]) => Promise<number>;
   onOpenOffloadQueue: () => void;
@@ -188,7 +188,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             className="btn-base btn-danger"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            移入废纸篓 ({selectedItems.length})
+            加入永久删除队列 ({selectedItems.length})
           </button>
         </div>
       </div>
@@ -297,6 +297,8 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                               <img
                                 src={`mv-thumb://${item.id}`}
                                 alt={item.fileName}
+                                loading="lazy"
+                                decoding="async"
                                 className="h-full w-full object-cover"
                               />
                             )}
@@ -313,7 +315,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                               )}
                               {checked && (
                                 <span className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700">
-                                  待移入废纸篓
+                                  待永久删除
                                 </span>
                               )}
                             </div>

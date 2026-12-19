@@ -105,11 +105,24 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
   const [diffFilter, setDiffFilter] = useState<'all' | CipherDiffType>('all');
   const [showNonDFiles, setShowNonDFiles] = useState(false);
   const [copiedDiffKey, setCopiedDiffKey] = useState<string | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+  const batchesSeqRef = React.useRef(0);
+  const detailSeqRef = React.useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const handleCopyDiffText = async (text: string, key: string) => {
     await navigator.clipboard.writeText(text);
     setCopiedDiffKey(key);
-    setTimeout(() => setCopiedDiffKey((prev) => (prev === key ? null : prev)), 1800);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedDiffKey((prev) => (prev === key ? null : prev));
+    }, 1800);
   };
 
   const isLocked = vault.lockState !== 'unlocked';
@@ -142,8 +155,10 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
         setLockNotice(
           `${nowTime} 检测结果：${vault.mountPointPath} 仍处于解锁挂载状态，请先在 Cryptomator 中完成锁定。`
         );
-      } else {
+      } else if (updated && updated.lockState === 'locked') {
         setBanner({ type: 'success', text: `${nowTime} 已确认保险库处于锁定静止态，可以安全扫描本地密文。` });
+      } else {
+        setLockNotice(`${nowTime} 无法确认保险库锁定状态，请检查挂载路径配置后重试。`);
       }
     } finally {
       setCheckingLock(false);
@@ -151,25 +166,31 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
   };
 
   const loadBatches = useCallback(async () => {
+    const reqId = ++batchesSeqRef.current;
     setLoadingList(true);
     try {
       const list = await window.mediaVault.listChangeBatches(vault.id);
+      if (batchesSeqRef.current !== reqId) return;
       setBatches(list);
       setSelectedId((prev) => {
         if (prev && list.some((b) => b.id === prev)) return prev;
         return list[0]?.id ?? null;
       });
     } finally {
-      setLoadingList(false);
+      if (batchesSeqRef.current === reqId) {
+        setLoadingList(false);
+      }
     }
   }, [vault.id]);
 
   const loadDetail = useCallback(async (batchId: string | null) => {
+    const reqId = ++detailSeqRef.current;
     if (!batchId) {
       setDetail(null);
       return;
     }
     const d = await window.mediaVault.getChangeBatchDetail(batchId);
+    if (detailSeqRef.current !== reqId) return;
     setDetail(d);
     setNoteInput(d?.batch.userNote ?? '');
   }, []);
@@ -998,6 +1019,8 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                               <img
                                 src={`mv-thumb://${item.id}`}
                                 alt=""
+                                loading="lazy"
+                                decoding="async"
                                 onError={() => {
                                   setBrokenThumbIds((prev) => {
                                     if (prev.has(item.id)) return prev;
@@ -1095,10 +1118,12 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
         confirmLabel="确认作废"
         busy={acting}
         busyLabel="正在作废..."
-        onCancel={() => setConfirmAction(null)}
+        onCancel={() => {
+          if (!acting) setConfirmAction(null);
+        }}
         onConfirm={async () => {
-          setConfirmAction(null);
           await handleCancelBatch();
+          setConfirmAction(null);
         }}
       />
 
@@ -1120,10 +1145,12 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
         confirmLabel="确认已上传并联动"
         busy={acting}
         busyLabel="正在确认..."
-        onCancel={() => setConfirmAction(null)}
+        onCancel={() => {
+          if (!acting) setConfirmAction(null);
+        }}
         onConfirm={async () => {
-          setConfirmAction(null);
           await handleConfirmUploaded();
+          setConfirmAction(null);
         }}
       />
 

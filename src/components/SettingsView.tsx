@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -149,13 +149,87 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [resetSpinning, setResetSpinning] = useState(false);
   const [glassResetSpinning, setGlassResetSpinning] = useState(false);
 
+  // Optimistic local state for smooth slider/color dragging with 160ms debounced SQLite writes
+  const [glassDraft, setGlassDraft] = useState<LiquidGlassSettings>(
+    settings.liquidGlass ?? { preset: 'standard', blurPx: 24, opacity: 72, saturation: 175, specular: 85 }
+  );
+  const [customAccentDraft, setCustomAccentDraft] = useState(settings.customAccentHex || '#2563EB');
+  const [dotColorsDraft, setDotColorsDraft] = useState<StatusDotColors>(settings.dotColors);
+  const toastTimerRef = useRef<number | null>(null);
+  const cacheResetTimerRef = useRef<number | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const pendingPatchRef = useRef<Partial<AppSettings>>({});
+
   useEffect(() => {
-    void window.mediaVault.getAppInfo().then(setInfo);
-  }, []);
+    setGlassDraft(
+      settings.liquidGlass ?? { preset: 'standard', blurPx: 24, opacity: 72, saturation: 175, specular: 85 }
+    );
+  }, [settings.liquidGlass]);
+
+  useEffect(() => {
+    setCustomAccentDraft(settings.customAccentHex || '#2563EB');
+  }, [settings.customAccentHex]);
+
+  useEffect(() => {
+    setDotColorsDraft(settings.dotColors);
+  }, [settings.dotColors]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void window.mediaVault.getAppInfo().then((data) => {
+      if (!cancelled) setInfo(data);
+    });
+    return () => {
+      cancelled = true;
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (cacheResetTimerRef.current !== null) window.clearTimeout(cacheResetTimerRef.current);
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        const pending = pendingPatchRef.current;
+        if (Object.keys(pending).length > 0) {
+          pendingPatchRef.current = {};
+          void onUpdateSettings(pending);
+        }
+      }
+    };
+  }, [onUpdateSettings]);
+
+  const scheduleDebouncedUpdate = (patch: Partial<AppSettings>) => {
+    pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      const toFlush = pendingPatchRef.current;
+      pendingPatchRef.current = {};
+      if (Object.keys(toFlush).length > 0) {
+        void onUpdateSettings(toFlush);
+      }
+    }, 160);
+  };
+
+  const updateGlassField = (field: 'blurPx' | 'opacity' | 'saturation' | 'specular', value: number) => {
+    const next: LiquidGlassSettings = { ...glassDraft, preset: 'custom', [field]: value };
+    setGlassDraft(next);
+    // Live-preview CSS variables immediately without waiting for SQLite roundtrip
+    const root = document.documentElement;
+    const alpha = Math.min(1, Math.max(0.4, next.opacity / 100));
+    root.style.setProperty('--glass-blur', `${next.blurPx}px`);
+    root.style.setProperty('--glass-alpha', alpha.toFixed(2));
+    root.style.setProperty('--glass-sidebar-alpha', Math.max(0.36, alpha - 0.04).toFixed(2));
+    root.style.setProperty('--glass-toolbar-alpha', Math.max(0.34, alpha - 0.06).toFixed(2));
+    root.style.setProperty('--glass-modal-alpha', Math.min(0.96, alpha + 0.14).toFixed(2));
+    root.style.setProperty('--glass-sat', `${next.saturation}%`);
+    root.style.setProperty('--glass-specular', Math.min(1, Math.max(0, next.specular / 100)).toFixed(2));
+    scheduleDebouncedUpdate({ liquidGlass: next });
+  };
 
   const showToast = (text: string) => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     setFeedback(text);
-    setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setFeedback((prev) => (prev === text ? null : prev));
     }, 2600);
   };
@@ -172,7 +246,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setCacheResultText(text);
     setCacheState('done');
     showToast(`内存缩略图缓存${text}`);
-    setTimeout(() => {
+    if (cacheResetTimerRef.current !== null) window.clearTimeout(cacheResetTimerRef.current);
+    cacheResetTimerRef.current = window.setTimeout(() => {
+      cacheResetTimerRef.current = null;
       setCacheState('idle');
     }, 2400);
   };
@@ -355,11 +431,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
                 <input
                   type="color"
-                  value={settings.customAccentHex || '#2563EB'}
+                  aria-label="自定义主题强调色"
+                  value={customAccentDraft}
                   onChange={(e) => {
-                    void onUpdateSettings({
+                    const hex = e.target.value.toUpperCase();
+                    setCustomAccentDraft(hex);
+                    scheduleDebouncedUpdate({
                       accentColor: 'custom',
-                      customAccentHex: e.target.value.toUpperCase()
+                      customAccentHex: hex
                     });
                   }}
                   className="absolute inset-0 cursor-pointer opacity-0"
@@ -455,102 +534,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="mt-3.5 grid grid-cols-1 gap-x-5 gap-y-3 rounded-xl border border-slate-900/6 bg-white/45 p-3.5 sm:grid-cols-2">
             <RecommendedSlider
               label="磨砂模糊度"
-              value={settings.liquidGlass?.blurPx ?? 24}
+              value={glassDraft.blurPx}
               min={0}
               max={44}
               step={2}
               recommended={24}
               unit=" px"
-              onChange={(blurPx) => {
-                void onUpdateSettings({
-                  liquidGlass: {
-                    ...(settings.liquidGlass ?? {
-                      preset: 'standard',
-                      blurPx: 24,
-                      opacity: 72,
-                      saturation: 175,
-                      specular: 85
-                    }),
-                    preset: 'custom',
-                    blurPx
-                  }
-                });
-              }}
+              onChange={(blurPx) => updateGlassField('blurPx', blurPx)}
             />
 
             <RecommendedSlider
               label="表面不透明度"
-              value={settings.liquidGlass?.opacity ?? 72}
+              value={glassDraft.opacity}
               min={40}
               max={100}
               step={2}
               recommended={72}
               unit="%"
-              onChange={(opacity) => {
-                void onUpdateSettings({
-                  liquidGlass: {
-                    ...(settings.liquidGlass ?? {
-                      preset: 'standard',
-                      blurPx: 24,
-                      opacity: 72,
-                      saturation: 175,
-                      specular: 85
-                    }),
-                    preset: 'custom',
-                    opacity
-                  }
-                });
-              }}
+              onChange={(opacity) => updateGlassField('opacity', opacity)}
             />
 
             <RecommendedSlider
               label="折射色彩饱和度"
-              value={settings.liquidGlass?.saturation ?? 175}
+              value={glassDraft.saturation}
               min={100}
               max={240}
               step={5}
               recommended={175}
               unit="%"
-              onChange={(saturation) => {
-                void onUpdateSettings({
-                  liquidGlass: {
-                    ...(settings.liquidGlass ?? {
-                      preset: 'standard',
-                      blurPx: 24,
-                      opacity: 72,
-                      saturation: 175,
-                      specular: 85
-                    }),
-                    preset: 'custom',
-                    saturation
-                  }
-                });
-              }}
+              onChange={(saturation) => updateGlassField('saturation', saturation)}
             />
 
             <RecommendedSlider
               label="边缘高光强度"
-              value={settings.liquidGlass?.specular ?? 85}
+              value={glassDraft.specular}
               min={0}
               max={100}
               step={5}
               recommended={85}
               unit="%"
-              onChange={(specular) => {
-                void onUpdateSettings({
-                  liquidGlass: {
-                    ...(settings.liquidGlass ?? {
-                      preset: 'standard',
-                      blurPx: 24,
-                      opacity: 72,
-                      saturation: 175,
-                      specular: 85
-                    }),
-                    preset: 'custom',
-                    specular
-                  }
-                });
-              }}
+              onChange={(specular) => updateGlassField('specular', specular)}
             />
           </div>
         </div>
@@ -634,12 +657,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     >
                       <input
                         type="color"
-                        value={currentHex}
-                        onChange={(e) =>
-                          void onUpdateSettings({
-                            dotColors: { ...settings.dotColors, [item.key]: e.target.value }
-                          })
-                        }
+                        aria-label={`${item.label}状态圆点自定义颜色`}
+                        value={dotColorsDraft[item.key] || currentHex}
+                        onChange={(e) => {
+                          const nextDots = { ...dotColorsDraft, [item.key]: e.target.value };
+                          setDotColorsDraft(nextDots);
+                          scheduleDebouncedUpdate({ dotColors: nextDots });
+                        }}
                         className="h-3.5 w-3.5 cursor-pointer border-0 bg-transparent p-0"
                       />
                       {currentHex.toUpperCase()}
@@ -810,7 +834,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* 4. About */}
       <section className="glass-panel rounded-2xl p-5">
         <div className="flex items-center gap-3.5">
-          <img src="/app-icon.png" alt="MediaVault" className="h-12 w-12 shrink-0" />
+          <img src="./app-icon.png" alt="MediaVault" className="h-12 w-12 shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <h2 className="text-[14px] font-semibold text-slate-900">MediaVault Manager</h2>
