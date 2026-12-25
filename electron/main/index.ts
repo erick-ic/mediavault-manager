@@ -332,6 +332,7 @@ function createWindow(): void {
 
   mainWindow.once('ready-to-show', () => {
     applyMacAppBranding();
+    mainWindow?.maximize();
     mainWindow?.show();
   });
 
