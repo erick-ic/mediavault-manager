@@ -16,6 +16,7 @@ import {
   GitCompareArrows,
   Image as ImageIcon,
   Lock,
+  Music,
   RefreshCw,
   X,
   XCircle
@@ -897,7 +898,7 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                                           d.cipherRelPath.split('/').pop() ?? d.cipherRelPath;
                                         void handleCopyDiffText(fileName, `name:${d.id}`);
                                       }}
-                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-50"
+                                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                                     >
                                       {copiedDiffKey === `name:${d.id}` ? (
                                         <>
@@ -917,7 +918,7 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                                       onClick={() =>
                                         void handleCopyDiffText(d.cipherRelPath, `path:${d.id}`)
                                       }
-                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-50"
+                                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                                     >
                                       {copiedDiffKey === `path:${d.id}` ? (
                                         <>
@@ -940,7 +941,7 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                                             d.cipherRelPath
                                           )
                                         }
-                                        className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-50"
+                                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                                       >
                                         <FolderSearch className="h-3 w-3" />
                                         定位本地
@@ -1043,6 +1044,8 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                                   <FileWarning className="h-5 w-5" />
                                 ) : item.mediaType === 'video' ? (
                                   <Film className="h-5 w-5" />
+                                ) : item.mediaType === 'audio' ? (
+                                  <Music className="h-5 w-5 text-violet-500" />
                                 ) : item.mediaType === 'file' ? (
                                   <FileText className="h-5 w-5 text-slate-500" />
                                 ) : (
@@ -1050,11 +1053,13 @@ export const ChangeBatchesView: React.FC<ChangeBatchesViewProps> = ({
                                 )}
                               </div>
                             )}
-                            {item.mediaType === 'video' && !isMissingItem && !isDeletedItem && (
-                              <span className="absolute bottom-0.5 right-0.5 rounded bg-black/70 px-1 py-0.25 font-mono text-[8.5px] leading-tight text-white">
-                                {formatDuration(item.durationSec)}
-                              </span>
-                            )}
+                            {(item.mediaType === 'video' || item.mediaType === 'audio') &&
+                              !isMissingItem &&
+                              !isDeletedItem && (
+                                <span className="absolute bottom-0.5 right-0.5 rounded bg-black/70 px-1 py-0.25 font-mono text-[8.5px] leading-tight text-white">
+                                  {formatDuration(item.durationSec)}
+                                </span>
+                              )}
                           </div>
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5">

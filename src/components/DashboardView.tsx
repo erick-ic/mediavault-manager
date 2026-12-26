@@ -21,6 +21,7 @@ import {
   KeyRound,
   Layers,
   Lock,
+  Music,
   Pause,
   RefreshCw,
   RotateCcw,
@@ -234,8 +235,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     totalActive > 0
       ? Math.min(100 - photoPercent, Math.round((stats.videoCount / totalActive) * 100))
       : 0;
+  const audioPercent =
+    totalActive > 0
+      ? Math.min(
+          100 - photoPercent - videoPercent,
+          Math.round((stats.audioCount / totalActive) * 100)
+        )
+      : 0;
   const filePercent =
-    totalActive > 0 && stats.fileCount > 0 ? Math.max(0, 100 - photoPercent - videoPercent) : 0;
+    totalActive > 0 && stats.fileCount > 0
+      ? Math.max(0, 100 - photoPercent - videoPercent - audioPercent)
+      : 0;
   const inBatchPercent =
     totalActive > 0 ? Math.min(100, Math.round((stats.inBatchCount / totalActive) * 100)) : 0;
 
@@ -432,6 +442,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   style={{ width: `${videoPercent}%` }}
                 />
               )}
+              {audioPercent > 0 && (
+                <div
+                  className="h-full bg-violet-500/80 transition-all duration-500"
+                  style={{ width: `${audioPercent}%` }}
+                />
+              )}
               {filePercent > 0 && (
                 <div
                   className="h-full bg-slate-400/55 transition-all duration-500"
@@ -440,7 +456,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               )}
             </div>
 
-            <div className="mt-3 grid grid-cols-2 gap-2 text-center sm:grid-cols-4">
+            <div className="mt-3 grid grid-cols-2 gap-2 text-center sm:grid-cols-5">
               <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2 py-2">
                 <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
                   {stats.photoCount}
@@ -457,6 +473,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className="mt-0.5 flex items-center justify-center gap-1 text-[10.5px] leading-[15px] text-slate-500">
                   <span className="accent-bar-secondary h-1.5 w-1.5 shrink-0 rounded-full" />
                   <span>视频 ({videoPercent}%)</span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2 py-2">
+                <div className="font-mono text-[15px] font-bold leading-snug text-slate-900">
+                  {stats.audioCount}
+                </div>
+                <div className="mt-0.5 flex items-center justify-center gap-1 text-[10.5px] leading-[15px] text-slate-500">
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-500/80" />
+                  <span>音频 ({audioPercent}%)</span>
                 </div>
               </div>
               <div className="rounded-xl border border-slate-900/6 bg-white/55 px-2 py-2">
@@ -795,6 +820,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <div className="flex h-full w-full items-center justify-center text-slate-300">
                       {item.mediaType === 'video' ? (
                         <Film className="h-6 w-6" />
+                      ) : item.mediaType === 'audio' ? (
+                        <Music className="h-6 w-6 text-violet-500/80" />
                       ) : item.mediaType === 'file' ? (
                         <FileText className="h-6 w-6 text-slate-500" />
                       ) : (
@@ -813,11 +840,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       已归档
                     </span>
                   )}
-                  {recentPreviewVisible && item.mediaType === 'video' && (
-                    <span className="absolute bottom-1 right-1 rounded bg-black/65 px-1 py-0.5 font-mono text-[9px] text-white">
-                      {formatDuration(item.durationSec)}
-                    </span>
-                  )}
+                  {recentPreviewVisible &&
+                    (item.mediaType === 'video' || item.mediaType === 'audio') && (
+                      <span className="absolute bottom-1 right-1 rounded bg-black/65 px-1 py-0.5 font-mono text-[9px] text-white">
+                        {formatDuration(item.durationSec)}
+                      </span>
+                    )}
                 </button>
               ))}
             </div>

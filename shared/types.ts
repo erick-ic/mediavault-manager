@@ -1,6 +1,6 @@
 export type VaultLockState = 'unlocked' | 'locked' | 'path_missing';
 
-export type MediaType = 'photo' | 'video' | 'file';
+export type MediaType = 'photo' | 'video' | 'audio' | 'file';
 
 export type MediaLifecycleState = 'active' | 'missing' | 'deleted';
 
@@ -59,6 +59,17 @@ export interface ImportMediaResult {
   firstError?: string;
   totalBytes: number;
   targetSubDir: string;
+}
+
+export interface MoveMediaResult {
+  movedCount: number;
+  renamedCount: number;
+  skippedSameDirCount: number;
+  skippedIneligibleCount: number;
+  failedCount: number;
+  firstError?: string;
+  targetSubDir: string;
+  movedIds: string[];
 }
 
 export interface TagRecord {
@@ -264,6 +275,8 @@ export interface MediaItem {
   lastBatchId: string | null;
   lastBatchNumber: number | null;
   hasThumbnail: boolean;
+  hasCustomThumbnail: boolean;
+  sourceUrl: string | null;
   tags: TagRecord[];
   cipherMapping: MediaCipherMapping | null;
 }
@@ -272,6 +285,7 @@ export type MediaFilterCategory =
   | 'all'
   | 'photos'
   | 'videos'
+  | 'audio'
   | 'files'
   | 'favorites'
   | 'recent'
@@ -298,6 +312,11 @@ export interface MediaQueryResult {
   total: number;
 }
 
+export interface UpdateMediaSourceUrlResult {
+  item: MediaItem | null;
+  coverStatus: 'fetched' | 'kept_custom' | 'failed' | 'skipped';
+}
+
 export interface DuplicateGroup {
   contentSha256: string;
   fileSize: number;
@@ -314,6 +333,7 @@ export interface VaultStats {
   totalCount: number;
   photoCount: number;
   videoCount: number;
+  audioCount: number;
   fileCount: number;
   totalBytes: number;
   localActiveCount: number;
@@ -742,14 +762,21 @@ export interface MediaVaultAPI {
   pickDirectory: (title: string) => Promise<string | null>;
   pickCipherFiles: (title: string) => Promise<string[]>;
   pickImportMediaFiles: (title: string) => Promise<string[]>;
+  pickCoverImage: (title: string) => Promise<string | null>;
   listVaultImportDirs: (vaultId: string) => Promise<VaultImportDirInfo[]>;
   importFilesToVault: (
     vaultId: string,
     sourcePaths: string[],
     targetSubDir?: string
   ) => Promise<ImportMediaResult>;
+  moveMediaFiles: (
+    vaultId: string,
+    mediaIds: string[],
+    targetSubDir?: string
+  ) => Promise<MoveMediaResult>;
   revealMediaInFinder: (vaultId: string, mediaId: string) => Promise<boolean>;
   openMediaWithSystemPlayer: (vaultId: string, mediaId: string) => Promise<boolean>;
+  openExternalUrl: (url: string) => Promise<boolean>;
   revealCipherRootInFinder: (vaultId: string) => Promise<boolean>;
 
   // Media scanning
@@ -765,6 +792,13 @@ export interface MediaVaultAPI {
 
   // M2: Favorites, Tags & Duplicates
   toggleFavorite: (mediaId: string) => Promise<boolean>;
+  updateMediaSourceUrl: (
+    mediaId: string,
+    sourceUrl: string | null
+  ) => Promise<UpdateMediaSourceUrlResult>;
+  fetchMediaCoverFromSourceUrl: (mediaId: string) => Promise<UpdateMediaSourceUrlResult>;
+  setMediaCustomCover: (mediaId: string, imagePath: string) => Promise<MediaItem | null>;
+  clearMediaCustomCover: (mediaId: string) => Promise<MediaItem | null>;
   listTags: (vaultId: string) => Promise<TagRecord[]>;
   createTag: (name: string, color: string) => Promise<TagRecord>;
   deleteTag: (tagId: string) => Promise<void>;

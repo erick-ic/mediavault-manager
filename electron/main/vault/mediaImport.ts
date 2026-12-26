@@ -2,13 +2,18 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import type { ImportMediaResult, VaultImportDirInfo } from '../../../shared/types';
+import type {
+  ImportMediaResult,
+  MoveMediaResult,
+  VaultImportDirInfo
+} from '../../../shared/types';
 import { sha256File } from '../security/crypto';
 import { safeLog } from '../security/logger';
 import {
   isPathInsideOrEqualRealSync,
   isPathOverlapRealSync,
-  normalizePathForCompare
+  normalizePathForCompare,
+  resolveContainedRealPathSync
 } from '../security/pathGuard';
 import type { VaultDatabase } from '../storage/database';
 import { runWithConcurrency } from '../scanner/concurrency';
@@ -498,5 +503,206 @@ export async function importFilesIntoVault(
     firstError,
     totalBytes,
     targetSubDir: cleanSubDir
+  };
+}
+
+async function allocateUniqueMoveDestPath(
+  desiredDest: string,
+  reservedPaths: Set<string>
+): Promise<{ finalPath: string; renamed: boolean }> {
+  const tryClaim = async (candidate: string): Promise<boolean> => {
+    const cmpKey = normalizePathForCompare(candidate);
+    if (reservedPaths.has(cmpKey)) return false;
+    try {
+      await fs.lstat(candidate);
+      return false;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        reservedPaths.add(cmpKey);
+        return true;
+      }
+      throw err;
+    }
+  };
+
+  if (await tryClaim(desiredDest)) {
+    return { finalPath: desiredDest, renamed: false };
+  }
+
+  const dir = path.dirname(desiredDest);
+  const ext = path.extname(desiredDest);
+  const base = path.basename(desiredDest, ext);
+  for (let i = 1; i <= 500; i += 1) {
+    const candidate = path.join(dir, `${base} (${i})${ext}`);
+    if (await tryClaim(candidate)) {
+      return { finalPath: candidate, renamed: true };
+    }
+  }
+  throw new Error('目标目录存在过多同名文件，无法移动');
+}
+
+/**
+ * Moves selected local active media files to another folder within the same unlocked writable
+ * Cryptomator mount, preserving media IDs, tags, favorites, custom covers, and source URLs.
+ */
+export async function moveMediaFilesInVault(
+  db: VaultDatabase,
+  vaultId: string,
+  mediaIds: string[],
+  targetSubDir?: string
+): Promise<MoveMediaResult> {
+  const vault = db.getVault(vaultId);
+  if (!vault) {
+    throw new Error('保险库不存在');
+  }
+
+  const status = inspectVaultStatus(vault);
+  if (status.lockState !== 'unlocked') {
+    throw new Error('保险库当前处于锁定状态，请先在 Cryptomator 中解锁（可写模式）后再移动文件');
+  }
+  if (status.isReadOnlyMount) {
+    throw new Error(
+      '保险库当前为「只读挂载」模式，无法移动文件。请在 Cryptomator 中锁定后取消勾选「只读模式」再重新解锁。'
+    );
+  }
+
+  const mountRoot = path.resolve(vault.mountPointPath);
+  const initialMountStat = await fs.stat(mountRoot);
+  if (!initialMountStat.isDirectory()) {
+    throw new Error('保险库挂载点不可用');
+  }
+  const expectedMountDev = initialMountStat.dev;
+
+  const cleanSubDir = sanitizeSubDir(targetSubDir);
+  const targetRoot = cleanSubDir ? path.resolve(mountRoot, cleanSubDir) : mountRoot;
+
+  if (!isPathInsideOrEqualRealSync(targetRoot, mountRoot)) {
+    throw new Error('目标路径超出保险库挂载目录范围');
+  }
+
+  await assertNotInsideNestedVault(mountRoot, targetRoot);
+
+  const uniqueIds = Array.from(new Set(mediaIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return {
+      movedCount: 0,
+      renamedCount: 0,
+      skippedSameDirCount: 0,
+      skippedIneligibleCount: 0,
+      failedCount: 0,
+      targetSubDir: cleanSubDir,
+      movedIds: []
+    };
+  }
+
+  await ensureSubdirInsideMount(mountRoot, targetRoot, expectedMountDev);
+
+  let movedCount = 0;
+  let renamedCount = 0;
+  let skippedSameDirCount = 0;
+  let skippedIneligibleCount = 0;
+  let failedCount = 0;
+  let firstError: string | undefined;
+  const movedIds: string[] = [];
+  const reservedPaths = new Set<string>();
+
+  for (const mediaId of uniqueIds) {
+    const item = db.getMediaItemById(mediaId);
+    if (
+      !item ||
+      item.vaultId !== vaultId ||
+      item.lifecycleState !== 'active' ||
+      item.storageTier !== 'local'
+    ) {
+      skippedIneligibleCount += 1;
+      continue;
+    }
+
+    const srcDirRaw = path.posix.dirname(item.relativePath);
+    const srcSubDir = srcDirRaw === '.' ? '' : srcDirRaw;
+    if (srcSubDir === cleanSubDir) {
+      skippedSameDirCount += 1;
+      continue;
+    }
+
+    const srcFullPath = resolveContainedRealPathSync(mountRoot, item.relativePath, {
+      requireExists: true,
+      rejectSymlink: true
+    });
+    if (!srcFullPath) {
+      failedCount += 1;
+      if (!firstError) firstError = '源文件不存在或已被移动';
+      continue;
+    }
+
+    let claimedPath: string | null = null;
+    try {
+      await assertMountStillMounted(mountRoot, expectedMountDev);
+      const desiredDest = path.resolve(targetRoot, item.fileName);
+      if (!isPathInsideOrEqualRealSync(desiredDest, targetRoot)) {
+        failedCount += 1;
+        continue;
+      }
+
+      const { finalPath, renamed } = await allocateUniqueMoveDestPath(desiredDest, reservedPaths);
+      claimedPath = finalPath;
+
+      await assertMountStillMounted(mountRoot, expectedMountDev);
+      await fs.rename(srcFullPath, finalPath);
+
+      const newStat = await fs.stat(finalPath);
+      const newRelPath = path.relative(mountRoot, finalPath).split(path.sep).join('/');
+      const newFileName = path.basename(finalPath);
+
+      db.relocateMedia({
+        vaultId,
+        mediaId: item.id,
+        oldRelativePath: item.relativePath,
+        newRelativePath: newRelPath,
+        newFileName,
+        mtimeMs: Math.floor(newStat.mtimeMs),
+        modifiedAt: newStat.mtime.toISOString(),
+        eventType: 'moved'
+      });
+
+      movedCount += 1;
+      if (renamed) renamedCount += 1;
+      movedIds.push(item.id);
+    } catch (err) {
+      failedCount += 1;
+      const msg = err instanceof Error ? err.message : '移动文件失败';
+      if (!firstError) firstError = msg;
+      safeLog.warn('MediaMove', 'Failed to move media file inside vault', {
+        vaultId,
+        reason: err instanceof Error ? err.name : 'unknown'
+      });
+      if (msg.includes('锁定或卸载') || msg.includes('挂载点已断开')) {
+        break;
+      }
+    } finally {
+      if (claimedPath) {
+        reservedPaths.delete(normalizePathForCompare(claimedPath));
+      }
+    }
+  }
+
+  safeLog.info('MediaMove', 'Completed vault media move', {
+    vaultId,
+    movedCount,
+    renamedCount,
+    skippedSameDirCount,
+    skippedIneligibleCount,
+    failedCount
+  });
+
+  return {
+    movedCount,
+    renamedCount,
+    skippedSameDirCount,
+    skippedIneligibleCount,
+    failedCount,
+    firstError,
+    targetSubDir: cleanSubDir,
+    movedIds
   };
 }

@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   ArrowRight,
+  Check,
   CheckCircle2,
   Cloud,
+  Copy,
   EyeOff,
   FileArchive,
   Film,
@@ -12,6 +14,7 @@ import {
   Image as ImageIcon,
   Layers,
   Lock,
+  Music,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -55,6 +58,7 @@ export const OffloadQueueView: React.FC<OffloadQueueViewProps> = ({
   const [clearing, setClearing] = useState(false);
   const [exportingSkeleton, setExportingSkeleton] = useState(false);
   const [skeletonHint, setSkeletonHint] = useState<string | null>(null);
+  const [copiedCipherKey, setCopiedCipherKey] = useState<string | null>(null);
   const [revealPrompting, setRevealPrompting] = useState(false);
   const [revealNonce, setRevealNonce] = useState(0);
   const [revealNotice, setRevealNotice] = useState<string | null>(null);
@@ -585,6 +589,8 @@ export const OffloadQueueView: React.FC<OffloadQueueViewProps> = ({
                     <Lock className="h-4 w-4 text-slate-400" />
                   ) : item.mediaType === 'video' ? (
                     <Film className="h-5 w-5 text-slate-400" />
+                  ) : item.mediaType === 'audio' ? (
+                    <Music className="h-5 w-5 text-violet-500" />
                   ) : item.mediaType === 'file' ? (
                     <FileArchive className="h-5 w-5 text-slate-500" />
                   ) : (
@@ -640,6 +646,32 @@ export const OffloadQueueView: React.FC<OffloadQueueViewProps> = ({
 
                 {/* Action switcher & Remove button */}
                 <div className="flex shrink-0 items-center gap-1">
+                  {item.cipherRelPath && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(item.cipherRelPath!);
+                        setCopiedCipherKey(item.mediaId);
+                        setTimeout(() => {
+                          setCopiedCipherKey((cur) => (cur === item.mediaId ? null : cur));
+                        }, 1600);
+                      }}
+                      title="复制密文路径"
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                    >
+                      {copiedCipherKey === item.mediaId ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" />
+                          已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          复制路径
+                        </>
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleToggleItemAction(item.mediaId, item.action)}

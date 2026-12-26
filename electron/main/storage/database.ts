@@ -116,7 +116,7 @@ export class VaultDatabase {
         vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
         relative_path TEXT NOT NULL,
         file_name TEXT NOT NULL,
-        media_type TEXT NOT NULL CHECK (media_type IN ('photo', 'video', 'file')),
+        media_type TEXT NOT NULL CHECK (media_type IN ('photo', 'video', 'audio', 'file')),
         mime_ext TEXT NOT NULL,
         file_size INTEGER NOT NULL,
         mtime_ms INTEGER NOT NULL,
@@ -131,6 +131,8 @@ export class VaultDatabase {
         lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle_state IN ('active', 'missing', 'deleted')),
         backup_state TEXT NOT NULL DEFAULT 'unbacked_up' CHECK (backup_state IN ('unbacked_up', 'in_batch', 'backed_up_confirmed')),
         has_thumbnail INTEGER NOT NULL DEFAULT 0,
+        has_custom_thumbnail INTEGER NOT NULL DEFAULT 0,
+        source_url TEXT,
         UNIQUE(vault_id, relative_path)
       );
 
@@ -312,16 +314,27 @@ export class VaultDatabase {
     if (!cols.some((c) => c.name === 'offloaded_at')) {
       this.db.exec(`ALTER TABLE media_items ADD COLUMN offloaded_at TEXT`);
     }
+    if (!cols.some((c) => c.name === 'has_custom_thumbnail')) {
+      this.db.exec(
+        `ALTER TABLE media_items ADD COLUMN has_custom_thumbnail INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+    if (!cols.some((c) => c.name === 'source_url')) {
+      this.db.exec(`ALTER TABLE media_items ADD COLUMN source_url TEXT`);
+    }
     this.db.exec(
       `CREATE INDEX IF NOT EXISTS idx_media_vault_tier ON media_items(vault_id, storage_tier)`
     );
 
-    // Upgrade legacy media_items CHECK constraint from ('photo', 'video') to ('photo', 'video', 'file')
+    // Upgrade legacy media_items CHECK constraint to include ('photo', 'video', 'audio', 'file')
     // safely with foreign_keys OFF so referencing rows (tags, events, mappings, queue, offloaded) stay intact.
     const mediaTableDef = this.db
       .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media_items'`)
       .get() as { sql?: string } | undefined;
-    if (mediaTableDef?.sql && !mediaTableDef.sql.includes(`'file'`)) {
+    if (
+      mediaTableDef?.sql &&
+      (!mediaTableDef.sql.includes(`'file'`) || !mediaTableDef.sql.includes(`'audio'`))
+    ) {
       this.db.pragma('foreign_keys = OFF');
       try {
         const rebuildMediaTx = this.db.transaction(() => {
@@ -331,7 +344,7 @@ export class VaultDatabase {
               vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
               relative_path TEXT NOT NULL,
               file_name TEXT NOT NULL,
-              media_type TEXT NOT NULL CHECK (media_type IN ('photo', 'video', 'file')),
+              media_type TEXT NOT NULL CHECK (media_type IN ('photo', 'video', 'audio', 'file')),
               mime_ext TEXT NOT NULL,
               file_size INTEGER NOT NULL,
               mtime_ms INTEGER NOT NULL,
@@ -346,6 +359,8 @@ export class VaultDatabase {
               lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle_state IN ('active', 'missing', 'deleted')),
               backup_state TEXT NOT NULL DEFAULT 'unbacked_up' CHECK (backup_state IN ('unbacked_up', 'in_batch', 'backed_up_confirmed')),
               has_thumbnail INTEGER NOT NULL DEFAULT 0,
+              has_custom_thumbnail INTEGER NOT NULL DEFAULT 0,
+              source_url TEXT,
               last_batch_id TEXT,
               storage_tier TEXT NOT NULL DEFAULT 'local',
               offloaded_at TEXT,
@@ -355,13 +370,15 @@ export class VaultDatabase {
               id, vault_id, relative_path, file_name, media_type, mime_ext,
               file_size, mtime_ms, content_sha256, width, height, duration_sec,
               created_at, modified_at, first_seen_at, is_favorite, lifecycle_state,
-              backup_state, has_thumbnail, last_batch_id, storage_tier, offloaded_at
+              backup_state, has_thumbnail, has_custom_thumbnail, source_url,
+              last_batch_id, storage_tier, offloaded_at
             )
             SELECT
               id, vault_id, relative_path, file_name, media_type, mime_ext,
               file_size, mtime_ms, content_sha256, width, height, duration_sec,
               created_at, modified_at, first_seen_at, is_favorite, lifecycle_state,
-              backup_state, has_thumbnail, last_batch_id, storage_tier, offloaded_at
+              backup_state, has_thumbnail, has_custom_thumbnail, source_url,
+              last_batch_id, storage_tier, offloaded_at
             FROM media_items;
             DROP TABLE media_items;
             ALTER TABLE media_items_new RENAME TO media_items;
@@ -373,7 +390,7 @@ export class VaultDatabase {
           `);
         });
         rebuildMediaTx();
-        safeLog.info('Database', 'Migrated media_items constraint to support file media_type');
+        safeLog.info('Database', 'Migrated media_items constraint to support audio & file media_type');
       } finally {
         this.db.pragma('foreign_keys = ON');
       }
@@ -536,11 +553,12 @@ export class VaultDatabase {
       lifecycleState: string;
       storageTier: MediaStorageTier;
       hasThumbnail: boolean;
+      hasCustomThumbnail: boolean;
     }
   > {
     const rows = this.db
       .prepare(
-        `SELECT id, relative_path, file_size, mtime_ms, content_sha256, lifecycle_state, storage_tier, has_thumbnail
+        `SELECT id, relative_path, file_size, mtime_ms, content_sha256, lifecycle_state, storage_tier, has_thumbnail, has_custom_thumbnail
          FROM media_items WHERE vault_id = ?`
       )
       .all(vaultId) as Array<Record<string, unknown>>;
@@ -556,6 +574,7 @@ export class VaultDatabase {
         lifecycleState: string;
         storageTier: MediaStorageTier;
         hasThumbnail: boolean;
+        hasCustomThumbnail: boolean;
       }
     >();
     for (const r of rows) {
@@ -568,7 +587,8 @@ export class VaultDatabase {
         lifecycleState: String(r.lifecycle_state),
         storageTier:
           String(r.storage_tier ?? 'local') === 'cloud_archived' ? 'cloud_archived' : 'local',
-        hasThumbnail: Boolean(r.has_thumbnail)
+        hasThumbnail: Boolean(r.has_thumbnail),
+        hasCustomThumbnail: Boolean(r.has_custom_thumbnail)
       });
     }
     return map;
@@ -906,6 +926,50 @@ export class VaultDatabase {
     return Boolean(row.is_favorite);
   }
 
+  getMediaItemById(mediaId: string): MediaItem | null {
+    const row = this.db
+      .prepare(
+        `SELECT m.*, cb.batch_number AS last_batch_number,
+                mcm.cipher_rel_path AS map_cipher_path,
+                mcm.cipher_file_size AS map_cipher_size,
+                mcm.cipher_sha256 AS map_cipher_sha,
+                mcm.confidence AS map_confidence,
+                mcm.candidate_count AS map_candidate_count,
+                mcm.updated_at AS map_updated_at
+         FROM media_items m
+         LEFT JOIN change_batches cb ON cb.id = m.last_batch_id
+         LEFT JOIN media_cipher_mappings mcm ON mcm.media_id = m.id
+         WHERE m.id = ?`
+      )
+      .get(mediaId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const item = this.mapMediaRow(row);
+    const tagsMap = this.getTagsForMediaIds([item.id]);
+    item.tags = tagsMap.get(item.id) ?? [];
+    return item;
+  }
+
+  updateMediaSourceUrl(mediaId: string, sourceUrl: string | null): MediaItem | null {
+    const normalized = sourceUrl && sourceUrl.trim().length > 0 ? sourceUrl.trim().slice(0, 2048) : null;
+    const res = this.db
+      .prepare(`UPDATE media_items SET source_url = ? WHERE id = ?`)
+      .run(normalized, mediaId);
+    if (res.changes === 0) return null;
+    return this.getMediaItemById(mediaId);
+  }
+
+  setMediaCustomThumbnail(
+    mediaId: string,
+    hasThumbnail: boolean,
+    hasCustomThumbnail: boolean
+  ): MediaItem | null {
+    const res = this.db
+      .prepare(`UPDATE media_items SET has_thumbnail = ?, has_custom_thumbnail = ? WHERE id = ?`)
+      .run(hasThumbnail ? 1 : 0, hasCustomThumbnail ? 1 : 0, mediaId);
+    if (res.changes === 0) return null;
+    return this.getMediaItemById(mediaId);
+  }
+
   listTags(vaultId: string): TagRecord[] {
     const rows = this.db
       .prepare(
@@ -1120,6 +1184,8 @@ export class VaultDatabase {
         conditions.push(`m.media_type = 'photo'`);
       } else if (category === 'videos') {
         conditions.push(`m.media_type = 'video'`);
+      } else if (category === 'audio') {
+        conditions.push(`m.media_type = 'audio'`);
       } else if (category === 'files') {
         conditions.push(`m.media_type = 'file'`);
       } else if (category === 'favorites') {
@@ -1132,8 +1198,10 @@ export class VaultDatabase {
     if (options.search && options.search.trim().length > 0) {
       const escaped = options.search.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
       const pattern = `%${escaped}%`;
-      conditions.push(`(m.file_name LIKE ? ESCAPE '\\' OR m.relative_path LIKE ? ESCAPE '\\')`);
-      params.push(pattern, pattern);
+      conditions.push(
+        `(m.file_name LIKE ? ESCAPE '\\' OR m.relative_path LIKE ? ESCAPE '\\' OR COALESCE(m.source_url, '') LIKE ? ESCAPE '\\')`
+      );
+      params.push(pattern, pattern, pattern);
     }
 
     const whereClause = conditions.join(' AND ');
@@ -1196,6 +1264,7 @@ export class VaultDatabase {
           COUNT(CASE WHEN lifecycle_state = 'active' THEN 1 END) AS total_count,
           COUNT(CASE WHEN lifecycle_state = 'active' AND media_type = 'photo' THEN 1 END) AS photo_count,
           COUNT(CASE WHEN lifecycle_state = 'active' AND media_type = 'video' THEN 1 END) AS video_count,
+          COUNT(CASE WHEN lifecycle_state = 'active' AND media_type = 'audio' THEN 1 END) AS audio_count,
           COUNT(CASE WHEN lifecycle_state = 'active' AND media_type = 'file' THEN 1 END) AS file_count,
           COALESCE(SUM(CASE WHEN lifecycle_state = 'active' THEN file_size ELSE 0 END), 0) AS total_bytes,
           COUNT(CASE WHEN lifecycle_state = 'active' AND storage_tier = 'local' THEN 1 END) AS local_active_count,
@@ -1246,6 +1315,7 @@ export class VaultDatabase {
       totalCount: Number(row.total_count ?? 0),
       photoCount: Number(row.photo_count ?? 0),
       videoCount: Number(row.video_count ?? 0),
+      audioCount: Number(row.audio_count ?? 0),
       fileCount: Number(row.file_count ?? 0),
       totalBytes: Number(row.total_bytes ?? 0),
       localActiveCount: Number(row.local_active_count ?? 0),
@@ -2062,7 +2132,13 @@ export class VaultDatabase {
       relativePath: String(row.relative_path),
       fileName: String(row.file_name),
       mediaType:
-        row.media_type === 'video' ? 'video' : row.media_type === 'file' ? 'file' : 'photo',
+        row.media_type === 'video'
+          ? 'video'
+          : row.media_type === 'audio'
+            ? 'audio'
+            : row.media_type === 'file'
+              ? 'file'
+              : 'photo',
       mimeExt: String(row.mime_ext),
       fileSize: Number(row.file_size),
       mtimeMs: Number(row.mtime_ms),
@@ -2086,6 +2162,8 @@ export class VaultDatabase {
           ? Number(row.last_batch_number)
           : null,
       hasThumbnail: Boolean(row.has_thumbnail),
+      hasCustomThumbnail: Boolean(row.has_custom_thumbnail),
+      sourceUrl: row.source_url ? String(row.source_url) : null,
       tags: [],
       cipherMapping: row.map_cipher_path
         ? ({
@@ -2614,7 +2692,14 @@ export class VaultDatabase {
       cipherSha256: r.cipher_sha256 ? String(r.cipher_sha256) : null,
       contentSha256: r.content_sha256 ? String(r.content_sha256) : null,
       fileSize: Number(r.file_size),
-      mediaType: r.media_type === 'video' ? 'video' : r.media_type === 'file' ? 'file' : 'photo',
+      mediaType:
+        r.media_type === 'video'
+          ? 'video'
+          : r.media_type === 'audio'
+            ? 'audio'
+            : r.media_type === 'file'
+              ? 'file'
+              : 'photo',
       storageTier:
         String(r.storage_tier ?? 'local') === 'cloud_archived' ? 'cloud_archived' : 'local',
       lifecycleState: String(r.lifecycle_state) === 'missing' ? 'missing' : 'active',

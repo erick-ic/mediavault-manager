@@ -1,16 +1,24 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   ChevronLeft,
   ChevronRight,
   Cloud,
   CloudDownload,
+  Copy,
   ExternalLink,
   FileArchive,
   FileText,
   FolderSearch,
+  ImagePlus,
+  Link2,
+  Music,
+  Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
+  Trash2,
   X,
   ZoomIn,
   ZoomOut
@@ -21,6 +29,7 @@ import { ESC_PRIORITY, hasActiveEscRetainLayer, useEscClose } from '../utils/esc
 
 interface MediaPreviewModalProps {
   item: MediaItem;
+  thumbVersion?: number;
   hasPrev: boolean;
   hasNext: boolean;
   onPrev: () => void;
@@ -28,23 +37,36 @@ interface MediaPreviewModalProps {
   onClose: () => void;
   onReveal: (item: MediaItem) => void;
   onOpenDownloadGuide?: (item: MediaItem) => void;
+  onItemUpdated?: (updated: MediaItem, bumpThumb?: boolean) => void;
 }
 
 export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   item,
+  thumbVersion = 0,
   hasPrev,
   hasNext,
   onPrev,
   onNext,
   onClose,
   onReveal,
-  onOpenDownloadGuide
+  onOpenDownloadGuide,
+  onItemUpdated
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [videoCodecUnsupported, setVideoCodecUnsupported] = useState(false);
+  const [audioCodecUnsupported, setAudioCodecUnsupported] = useState(false);
   const [photoLoadFailed, setPhotoLoadFailed] = useState(false);
   const [thumbBroken, setThumbBroken] = useState(false);
+  const [editingSourceUrl, setEditingSourceUrl] = useState(false);
+  const [sourceUrlDraft, setSourceUrlDraft] = useState(item.sourceUrl ?? '');
+  const [savingSourceUrl, setSavingSourceUrl] = useState(false);
+  const [sourceUrlError, setSourceUrlError] = useState<string | null>(null);
+  const [copiedSourceUrl, setCopiedSourceUrl] = useState(false);
+  const [sourceUrlNotice, setSourceUrlNotice] = useState<string | null>(null);
+  const [updatingCover, setUpdatingCover] = useState(false);
+  const [coverError, setCoverError] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
@@ -96,10 +118,26 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
   useEffect(() => {
     setVideoCodecUnsupported(false);
+    setAudioCodecUnsupported(false);
     setPhotoLoadFailed(false);
     setThumbBroken(false);
+    setEditingSourceUrl(false);
+    setSourceUrlDraft(item.sourceUrl ?? '');
+    setSourceUrlError(null);
+    setSourceUrlNotice(null);
+    setCoverError(null);
     resetZoom();
   }, [item.id]);
+
+  useEffect(() => {
+    setThumbBroken(false);
+  }, [thumbVersion]);
+
+  useEffect(() => {
+    if (!editingSourceUrl) {
+      setSourceUrlDraft(item.sourceUrl ?? '');
+    }
+  }, [item.sourceUrl, editingSourceUrl]);
 
   useEscClose(true, onClose, false, ESC_PRIORITY.PREVIEW);
 
@@ -115,12 +153,15 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
         navRef.current.onPrev();
       } else if (e.key === 'ArrowRight' && navRef.current.hasNext) {
         navRef.current.onNext();
-      } else if (e.code === 'Space' && !navRef.current.isPhoto && videoRef.current) {
-        e.preventDefault();
-        if (videoRef.current.paused) {
-          void videoRef.current.play().catch(() => {});
-        } else {
-          videoRef.current.pause();
+      } else if (e.code === 'Space' && !navRef.current.isPhoto) {
+        const mediaEl = videoRef.current ?? audioRef.current;
+        if (mediaEl) {
+          e.preventDefault();
+          if (mediaEl.paused) {
+            void mediaEl.play().catch(() => {});
+          } else {
+            mediaEl.pause();
+          }
         }
       } else if (navRef.current.isPhoto && (e.key === '+' || e.key === '=')) {
         e.preventDefault();
@@ -138,8 +179,98 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   }, []);
 
   const mediaSrc = `mv-media://${item.id}`;
+  const thumbSrc = `mv-thumb://${item.id}${thumbVersion > 0 ? `?v=${thumbVersion}` : ''}`;
 
-  // Ensure video src & playback survive React StrictMode double-invoke while still
+  const handleSaveSourceUrl = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setSavingSourceUrl(true);
+    setSourceUrlError(null);
+    setSourceUrlNotice(null);
+    try {
+      const res = await window.mediaVault.updateMediaSourceUrl(
+        item.id,
+        sourceUrlDraft.trim() || null
+      );
+      if (res.item) {
+        onItemUpdated?.(res.item, res.coverStatus === 'fetched');
+      }
+      if (res.coverStatus === 'fetched') {
+        setSourceUrlNotice('已保存链接并自动提取封面');
+      } else if (res.coverStatus === 'kept_custom') {
+        setSourceUrlNotice('已保存链接（保留了自定义封面）');
+      } else if (res.coverStatus === 'failed') {
+        setSourceUrlNotice('已保存链接，未能自动提取封面，可手动上传封面');
+      }
+      setEditingSourceUrl(false);
+    } catch (err) {
+      setSourceUrlError(err instanceof Error ? err.message : '保存来源链接失败');
+    } finally {
+      setSavingSourceUrl(false);
+    }
+  };
+
+  const handleRefetchCoverFromUrl = async () => {
+    setCoverError(null);
+    setSourceUrlNotice(null);
+    setUpdatingCover(true);
+    try {
+      const res = await window.mediaVault.fetchMediaCoverFromSourceUrl(item.id);
+      if (res.item && res.coverStatus === 'fetched') {
+        onItemUpdated?.(res.item, true);
+        setSourceUrlNotice('已从来源链接重新提取封面');
+      } else {
+        setCoverError('未能从该链接提取到封面，可尝试手动上传');
+      }
+    } catch (err) {
+      setCoverError(err instanceof Error ? err.message : '提取封面失败');
+    } finally {
+      setUpdatingCover(false);
+    }
+  };
+
+  const handlePickCustomCover = async () => {
+    setCoverError(null);
+    try {
+      const picked = await window.mediaVault.pickCoverImage(`为「${item.fileName}」选择封面图片`);
+      if (!picked) return;
+      setUpdatingCover(true);
+      const updated = await window.mediaVault.setMediaCustomCover(item.id, picked);
+      if (updated) {
+        onItemUpdated?.(updated, true);
+      }
+    } catch (err) {
+      setCoverError(err instanceof Error ? err.message : '更新封面失败');
+    } finally {
+      setUpdatingCover(false);
+    }
+  };
+
+  const handleClearCustomCover = async () => {
+    setCoverError(null);
+    setUpdatingCover(true);
+    try {
+      const updated = await window.mediaVault.clearMediaCustomCover(item.id);
+      if (updated) {
+        onItemUpdated?.(updated, true);
+      }
+    } catch (err) {
+      setCoverError(err instanceof Error ? err.message : '清除自定义封面失败');
+    } finally {
+      setUpdatingCover(false);
+    }
+  };
+
+  const handleCopySourceUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedSourceUrl(true);
+      setTimeout(() => setCopiedSourceUrl(false), 1600);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  // Ensure video/audio src & playback survive React StrictMode double-invoke while still
   // releasing stream handles cleanly on item change or modal unmount.
   useEffect(() => {
     const v = videoRef.current;
@@ -155,6 +286,24 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
         v.pause();
         v.removeAttribute('src');
         v.load();
+      }
+    };
+  }, [item.id, item.mediaType, mediaSrc]);
+
+  useEffect(() => {
+    const a = audioRef.current;
+    if (a && item.mediaType === 'audio') {
+      if (a.getAttribute('src') !== mediaSrc) {
+        a.setAttribute('src', mediaSrc);
+        a.load();
+      }
+      void a.play().catch(() => {});
+    }
+    return () => {
+      if (a) {
+        a.pause();
+        a.removeAttribute('src');
+        a.load();
       }
     };
   }, [item.id, item.mediaType, mediaSrc]);
@@ -200,7 +349,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           <div className="mt-0.5 truncate text-[11px] text-white/60">
             {item.relativePath} · {formatBytes(item.fileSize)}
             {item.width && item.height ? ` · ${item.width}×${item.height}` : ''}
-            {item.mediaType === 'video' && item.durationSec !== null
+            {(item.mediaType === 'video' || item.mediaType === 'audio') && item.durationSec !== null
               ? ` · ${formatDuration(item.durationSec)}`
               : ''}
             {' · '}
@@ -249,16 +398,17 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               )}
             </div>
           )}
-          {!isUnavailable && (item.mediaType === 'video' || item.mediaType === 'file') && (
-            <button
-              type="button"
-              onClick={() => void window.mediaVault.openMediaWithSystemPlayer(item.vaultId, item.id)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 text-[12px] font-medium text-white transition-colors hover:bg-white/20"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              {item.mediaType === 'video' ? '系统播放器打开' : '系统默认应用打开'}
-            </button>
-          )}
+          {!isUnavailable &&
+            (item.mediaType === 'video' || item.mediaType === 'audio' || item.mediaType === 'file') && (
+              <button
+                type="button"
+                onClick={() => void window.mediaVault.openMediaWithSystemPlayer(item.vaultId, item.id)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 text-[12px] font-medium text-white transition-colors hover:bg-white/20"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {item.mediaType === 'file' ? '系统默认应用打开' : '系统播放器打开'}
+              </button>
+            )}
           {!isUnavailable && (
             <button
               type="button"
@@ -388,6 +538,213 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 生成云盘按需下载清单
               </button>
             )}
+          </div>
+        ) : item.mediaType === 'audio' ? (
+          <div className="flex w-full max-w-lg flex-col items-center rounded-3xl border border-white/15 bg-white/8 p-7 text-center shadow-2xl backdrop-blur-xl">
+            {/* Cover Art */}
+            <div className="group relative h-52 w-52 overflow-hidden rounded-2xl border border-white/15 bg-gradient-to-br from-violet-500/30 via-indigo-500/20 to-slate-900/80 shadow-xl">
+              {item.hasThumbnail && !thumbBroken ? (
+                <img
+                  src={thumbSrc}
+                  alt={item.fileName}
+                  onError={() => setThumbBroken(true)}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-white/75">
+                  <Music className="h-14 w-14" />
+                  <span className="rounded-md bg-white/12 px-2 py-0.5 font-mono text-[11px] font-semibold">
+                    {item.mimeExt.replace('.', '').toUpperCase()}
+                  </span>
+                </div>
+              )}
+              {onItemUpdated && (
+                <div className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent p-2.5 opacity-0 transition-opacity group-hover:opacity-100">
+                  <button
+                    type="button"
+                    disabled={updatingCover}
+                    onClick={() => void handlePickCustomCover()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-white/20 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-md hover:bg-white/30 disabled:opacity-50"
+                  >
+                    <ImagePlus className="h-3 w-3" />
+                    {item.hasThumbnail ? '更换封面' : '设置封面'}
+                  </button>
+                  {item.hasCustomThumbnail && (
+                    <button
+                      type="button"
+                      disabled={updatingCover}
+                      onClick={() => void handleClearCustomCover()}
+                      title="移除自定义封面"
+                      className="inline-flex items-center gap-1 rounded-lg bg-red-500/75 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {coverError && (
+              <div className="mt-2 text-[11px] text-rose-300">{coverError}</div>
+            )}
+
+            <div className="mt-5 w-full break-all text-[16px] font-semibold text-white">
+              {item.fileName}
+            </div>
+            <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5 text-[12px] text-white/60">
+              <span className="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-white/85">
+                {item.mimeExt.replace('.', '').toUpperCase()}
+              </span>
+              <span>·</span>
+              <span>{formatBytes(item.fileSize)}</span>
+              {item.durationSec !== null && (
+                <>
+                  <span>·</span>
+                  <span className="font-mono">{formatDuration(item.durationSec)}</span>
+                </>
+              )}
+            </div>
+
+            {/* Audio Player */}
+            <div className="mt-5 w-full">
+              {audioCodecUnsupported ? (
+                <div className="rounded-xl border border-white/15 bg-black/25 p-4">
+                  <p className="text-[12px] text-white/80">
+                    内置播放器暂不支持此音频编码，可调用系统默认播放器播放。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void window.mediaVault.openMediaWithSystemPlayer(item.vaultId, item.id)
+                    }
+                    className="btn-base btn-primary mt-3"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    用系统播放器打开
+                  </button>
+                </div>
+              ) : (
+                <audio
+                  ref={audioRef}
+                  key={item.id}
+                  src={mediaSrc}
+                  controls
+                  autoPlay
+                  preload="metadata"
+                  onMouseUp={(e) => e.currentTarget.blur()}
+                  onSeeked={(e) => e.currentTarget.blur()}
+                  onError={() => setAudioCodecUnsupported(true)}
+                  className="w-full"
+                />
+              )}
+            </div>
+
+            {/* Optional Source Link */}
+            <div className="mt-5 w-full rounded-2xl border border-white/10 bg-black/25 px-3.5 py-2.5 text-left">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-white/65">
+                  <Link2 className="h-3 w-3" />
+                  来源链接（选填）
+                </span>
+                {onItemUpdated && !editingSourceUrl && (
+                  <div className="flex items-center gap-1">
+                    {item.sourceUrl && (
+                      <button
+                        type="button"
+                        disabled={updatingCover}
+                        onClick={() => void handleRefetchCoverFromUrl()}
+                        title="从来源链接重新提取封面"
+                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-white/75 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-2.5 w-2.5 ${updatingCover ? 'animate-spin' : ''}`} />
+                        提取封面
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSourceUrlDraft(item.sourceUrl ?? '');
+                        setSourceUrlError(null);
+                        setSourceUrlNotice(null);
+                        setEditingSourceUrl(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-white/75 transition-colors hover:bg-white/10 hover:text-white"
+                    >
+                      <Pencil className="h-2.5 w-2.5" />
+                      {item.sourceUrl ? '编辑' : '添加链接'}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {editingSourceUrl ? (
+                <form onSubmit={(e) => void handleSaveSourceUrl(e)} className="mt-2 space-y-2">
+                  <input
+                    type="url"
+                    value={sourceUrlDraft}
+                    onChange={(e) => setSourceUrlDraft(e.target.value)}
+                    placeholder="粘贴 https://... 分享链接（保存后自动提取封面，留空则清除）"
+                    autoFocus
+                    className="w-full rounded-lg border border-white/20 bg-black/40 px-2.5 py-1.5 text-[12px] text-white placeholder:text-white/35 focus:border-white/50 focus:outline-none"
+                  />
+                  {sourceUrlError && (
+                    <div className="text-[11px] text-rose-300">{sourceUrlError}</div>
+                  )}
+                  <div className="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      disabled={savingSourceUrl}
+                      onClick={() => {
+                        setEditingSourceUrl(false);
+                        setSourceUrlError(null);
+                      }}
+                      className="rounded-lg px-2.5 py-1 text-[11px] text-white/70 hover:bg-white/10"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingSourceUrl}
+                      className="keep-light-cta rounded-lg bg-white px-3 py-1 text-[11px] font-medium text-slate-900 hover:bg-white/90 disabled:opacity-50"
+                    >
+                      {savingSourceUrl
+                        ? sourceUrlDraft.trim()
+                          ? '提取封面中...'
+                          : '保存中...'
+                        : '保存'}
+                    </button>
+                  </div>
+                </form>
+              ) : item.sourceUrl ? (
+                <div className="mt-1.5 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void window.mediaVault.openExternalUrl(item.sourceUrl!)}
+                    title={item.sourceUrl}
+                    className="min-w-0 flex-1 truncate text-left text-[12px] text-sky-300 underline decoration-sky-300/40 underline-offset-2 hover:text-sky-200"
+                  >
+                    {item.sourceUrl}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopySourceUrl(item.sourceUrl!)}
+                    title="复制来源链接"
+                    className="shrink-0 rounded-md p-1 text-white/70 hover:bg-white/10 hover:text-white"
+                  >
+                    {copiedSourceUrl ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <div className="mt-1 text-[11.5px] text-white/40">未填写来源链接（添加后自动提取封面）</div>
+              )}
+              {sourceUrlNotice && !editingSourceUrl && (
+                <div className="mt-1.5 text-[11px] text-emerald-300/90">{sourceUrlNotice}</div>
+              )}
+            </div>
           </div>
         ) : item.mediaType === 'file' ? (
           <div className="flex max-w-md flex-col items-center rounded-2xl border border-white/15 bg-white/8 p-8 text-center backdrop-blur-md">

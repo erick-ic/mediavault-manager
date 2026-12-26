@@ -207,7 +207,8 @@ export class PlainMediaScanner {
       for (const file of discovered) {
         seenPaths.add(file.relativePath);
         const existing = existingMap.get(file.relativePath);
-        const needsThumb = file.mediaType !== 'file';
+        // Audio files may legitimately have no embedded artwork; do not force re-index solely for missing thumbnails
+        const needsThumb = file.mediaType === 'photo' || file.mediaType === 'video';
         const thumbReady = !needsThumb || (Boolean(existing?.hasThumbnail) && storedThumbIds.has(existing!.id));
 
         const unchanged =
@@ -312,7 +313,10 @@ export class PlainMediaScanner {
                 const eventType = oldDir === newDir ? 'renamed' : 'moved';
 
                 let relocatedHasThumb = matchedOld.hasThumbnail && storedThumbIds.has(matchedOld.id);
-                if (file.mediaType !== 'file' && !relocatedHasThumb) {
+                if (
+                  (file.mediaType === 'photo' || file.mediaType === 'video') &&
+                  !relocatedHasThumb
+                ) {
                   const meta = await extractMediaMetadata(
                     file.fullPath,
                     file.mediaType,
@@ -355,7 +359,11 @@ export class PlainMediaScanner {
             if (controller.signal.aborted) break;
 
             let hasThumbnail = false;
-            if (meta.thumbnailJpeg) {
+            const preserveCustomCover =
+              Boolean(existing?.hasCustomThumbnail) && storedThumbIds.has(mediaId);
+            if (preserveCustomCover) {
+              hasThumbnail = true;
+            } else if (meta.thumbnailJpeg) {
               await this.thumbStore.putAsync(mediaId, meta.thumbnailJpeg);
               storedThumbIds.add(mediaId);
               hasThumbnail = true;

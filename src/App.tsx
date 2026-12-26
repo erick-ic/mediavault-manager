@@ -16,6 +16,7 @@ import {
   LayoutDashboard,
   Lock,
   LockOpen,
+  Music,
   Pause,
   Pencil,
   Plus,
@@ -150,6 +151,7 @@ const EMPTY_STATS: VaultStats = {
   totalCount: 0,
   photoCount: 0,
   videoCount: 0,
+  audioCount: 0,
   fileCount: 0,
   totalBytes: 0,
   localActiveCount: 0,
@@ -1242,6 +1244,17 @@ export function App() {
                 }}
               />
               <SidebarItem
+                icon={<Music className="h-4 w-4" />}
+                label="音频"
+                badge={stats.audioCount}
+                active={section === 'library' && !activeTagId && category === 'audio'}
+                onClick={() => {
+                  setSection('library');
+                  setActiveTagId(null);
+                  setCategory('audio');
+                }}
+              />
+              <SidebarItem
                 icon={<FileArchive className="h-4 w-4" />}
                 label="文档/压缩包"
                 badge={stats.fileCount}
@@ -1556,6 +1569,11 @@ export function App() {
                 void window.mediaVault.revealMediaInFinder(activeVault.id, item.id)
               }
               onToggleFavorite={handleToggleFavorite}
+              onUpdateMediaItem={(updated) => {
+                setMediaItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+                setRecentMediaItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+              }}
+              onMoveMediaCompleted={refreshAll}
               onSetMediaTags={handleSetMediaTags}
               onCreateAndAttachTag={handleCreateAndAttachTag}
               onSyncCipherMappings={async () => {

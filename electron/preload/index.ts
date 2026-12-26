@@ -25,13 +25,17 @@ const api: MediaVaultAPI = {
   pickDirectory: (title: string) => ipcRenderer.invoke('dialog:pick-directory', title),
   pickCipherFiles: (title: string) => ipcRenderer.invoke('dialog:pick-cipher-files', title),
   pickImportMediaFiles: (title: string) => ipcRenderer.invoke('dialog:pick-import-media', title),
+  pickCoverImage: (title: string) => ipcRenderer.invoke('dialog:pick-cover-image', title),
   listVaultImportDirs: (vaultId: string) => ipcRenderer.invoke('vault:list-import-dirs', vaultId),
   importFilesToVault: (vaultId: string, sourcePaths: string[], targetSubDir?: string) =>
     ipcRenderer.invoke('vault:import-media', vaultId, sourcePaths, targetSubDir),
+  moveMediaFiles: (vaultId: string, mediaIds: string[], targetSubDir?: string) =>
+    ipcRenderer.invoke('vault:move-media', vaultId, mediaIds, targetSubDir),
   revealMediaInFinder: (vaultId: string, mediaId: string) =>
     ipcRenderer.invoke('shell:reveal-media', vaultId, mediaId),
   openMediaWithSystemPlayer: (vaultId: string, mediaId: string) =>
     ipcRenderer.invoke('shell:open-media', vaultId, mediaId),
+  openExternalUrl: (url: string) => ipcRenderer.invoke('shell:open-external-url', url),
   revealCipherRootInFinder: (vaultId: string) => ipcRenderer.invoke('shell:reveal-cipher', vaultId),
 
   startPlainScan: (vaultId: string, forceRebuild = false) =>
@@ -55,6 +59,13 @@ const api: MediaVaultAPI = {
   getVaultStats: (vaultId: string) => ipcRenderer.invoke('media:stats', vaultId),
 
   toggleFavorite: (mediaId: string) => ipcRenderer.invoke('media:toggle-favorite', mediaId),
+  updateMediaSourceUrl: (mediaId: string, sourceUrl: string | null) =>
+    ipcRenderer.invoke('media:update-source-url', mediaId, sourceUrl),
+  fetchMediaCoverFromSourceUrl: (mediaId: string) =>
+    ipcRenderer.invoke('media:fetch-cover-from-url', mediaId),
+  setMediaCustomCover: (mediaId: string, imagePath: string) =>
+    ipcRenderer.invoke('media:set-custom-cover', mediaId, imagePath),
+  clearMediaCustomCover: (mediaId: string) => ipcRenderer.invoke('media:clear-custom-cover', mediaId),
   listTags: (vaultId: string) => ipcRenderer.invoke('tags:list', vaultId),
   createTag: (name: string, color: string) => ipcRenderer.invoke('tags:create', name, color),
   deleteTag: (tagId: string) => ipcRenderer.invoke('tags:delete', tagId),

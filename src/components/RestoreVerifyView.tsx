@@ -799,51 +799,53 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                     const expanded =
                       showAllCriticalMeta !== null ? showAllCriticalMeta : hasUnverifiedMeta;
                     return (
-                      <div className="mt-3.5 rounded-xl border border-slate-900/10 bg-white/75 p-3">
-                        <button
-                          type="button"
-                          onClick={() => setShowAllCriticalMeta(!expanded)}
-                          className="flex w-full items-center justify-between gap-2 text-left text-[12px]"
-                        >
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-semibold text-slate-900">
-                              优先核验 · 全部关键元数据（钥匙与目录树）
+                      <div className="mt-3.5 overflow-hidden rounded-xl border border-slate-200/80 bg-white/75">
+                        <div className={`px-3.5 py-2.5 ${expanded ? 'border-b border-slate-100' : ''}`}>
+                          <button
+                            type="button"
+                            onClick={() => setShowAllCriticalMeta(!expanded)}
+                            className="flex w-full items-center justify-between gap-2 text-left text-[12px]"
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-slate-900">
+                                优先核验 · 全部关键元数据（钥匙与目录树）
+                              </span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-medium ${
+                                  hasUnverifiedMeta
+                                    ? 'bg-amber-500/15 text-amber-800'
+                                    : 'bg-emerald-500/12 text-emerald-700'
+                                }`}
+                              >
+                                已实测 {cloudAuditPlan.verifiedCriticalMeta} /{' '}
+                                {cloudAuditPlan.totalCriticalMeta}
+                              </span>
+                            </div>
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                              {expanded ? '收起' : '展开全部'}
+                              {expanded ? (
+                                <ChevronUp className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              )}
                             </span>
-                            <span
-                              className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-medium ${
-                                hasUnverifiedMeta
-                                  ? 'bg-amber-500/15 text-amber-800'
-                                  : 'bg-emerald-500/12 text-emerald-700'
-                              }`}
-                            >
-                              已实测 {cloudAuditPlan.verifiedCriticalMeta} /{' '}
-                              {cloudAuditPlan.totalCriticalMeta}
-                            </span>
-                          </div>
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
-                            {expanded ? '收起' : '展开全部'}
-                            {expanded ? (
-                              <ChevronUp className="h-3.5 w-3.5" />
-                            ) : (
-                              <ChevronDown className="h-3.5 w-3.5" />
-                            )}
-                          </span>
-                        </button>
-                        <p className="mt-1 text-[11px] text-slate-500">
-                          只要这 {cloudAuditPlan.totalCriticalMeta} 项关键元数据完整无损，即使云端个别媒体文件缺失，其余所有未缺失文件依然可以 100% 正常解锁恢复。
-                        </p>
+                          </button>
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            只要这 {cloudAuditPlan.totalCriticalMeta} 项关键元数据完整无损，即使云端个别媒体文件缺失，其余所有未缺失文件依然可以 100% 正常解锁恢复。
+                          </p>
+                        </div>
 
                         {expanded && (
-                          <div className="mt-2.5 max-h-56 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200/70 bg-white/85">
+                          <div className="max-h-56 divide-y divide-slate-100 overflow-y-auto">
                             {cloudAuditPlan.criticalMetaTargets.map((meta) => (
                               <div
                                 key={meta.cipherRelPath}
-                                className="flex items-center justify-between gap-2 px-3 py-2 text-[11.5px]"
+                                className="list-row-interactive flex items-center justify-between gap-3 px-3.5 py-2 text-[11.5px]"
                               >
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-1.5">
                                     <span
-                                      className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                      className={`inline-block shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
                                         meta.lastVerifiedAt
                                           ? 'bg-emerald-500/12 text-emerald-700'
                                           : 'bg-amber-500/15 text-amber-800'
@@ -870,7 +872,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                                       await navigator.clipboard.writeText(meta.cipherRelPath);
                                       triggerCopiedPath(key, 1800);
                                     }}
-                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 hover:bg-slate-50"
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                                   >
                                     {copiedIssuePath === `meta:${meta.cipherRelPath}` ? (
                                       <>
@@ -936,26 +938,41 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                           )}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await navigator.clipboard.writeText(item.fileName);
-                          triggerCopiedPath(`audit:${item.cipherRelPath}`, 1600);
-                        }}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
-                      >
-                        {copiedIssuePath === `audit:${item.cipherRelPath}` ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-600" />
-                            已复制
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            复制文件名
-                          </>
-                        )}
-                      </button>
+                      {(() => {
+                        const isGenericMetaName =
+                          item.fileName === 'dir.c9r' ||
+                          item.fileName === 'dirid.c9r' ||
+                          item.fileName === 'name.c9s';
+                        const copyValue = isGenericMetaName ? item.cipherRelPath : item.fileName;
+                        const copyLabel = isGenericMetaName ? '复制路径' : '复制文件名';
+                        return (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await navigator.clipboard.writeText(copyValue);
+                              triggerCopiedPath(`audit:${item.cipherRelPath}`, 1600);
+                            }}
+                            title={
+                              isGenericMetaName
+                                ? '此类目录元数据在多目录同名，复制完整路径便于定位'
+                                : '复制唯一密文文件名，可直接粘贴到网盘搜索框定位'
+                            }
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                          >
+                            {copiedIssuePath === `audit:${item.cipherRelPath}` ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-600" />
+                                已复制
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                {copyLabel}
+                              </>
+                            )}
+                          </button>
+                        );
+                      })()}
                     </div>
                   ))}
                 </div>
@@ -1061,22 +1078,103 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                             </span>
                           )}
                       </div>
-                      <span className="text-[11px] text-slate-400">
-                        本次用时 {formatElapsedMs(cloudAuditResult.durationMs)} · 校验{' '}
-                        {formatBytes(cloudAuditResult.totalCheckedBytes)} ·{' '}
-                        {formatDateTime(cloudAuditResult.checkedAt)}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(cloudAuditResult.corruptedCount > 0 ||
+                          cloudAuditResult.unmatchedCount > 0) && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const names = cloudAuditResult.items
+                                .filter((i) => i.status !== 'verified')
+                                .map((i) => i.sourceFileName)
+                                .join('\n');
+                              await navigator.clipboard.writeText(names);
+                              triggerCopiedPath('audit-res:issues-all', 1600);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                          >
+                            {copiedIssuePath === 'audit-res:issues-all' ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-600" />
+                                已复制异常/未匹配清单
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                复制异常/未匹配清单
+                              </>
+                            )}
+                          </button>
+                        )}
+                        <span className="text-[11px] text-slate-400">
+                          本次用时 {formatElapsedMs(cloudAuditResult.durationMs)} · 校验{' '}
+                          {formatBytes(cloudAuditResult.totalCheckedBytes)} ·{' '}
+                          {formatDateTime(cloudAuditResult.checkedAt)}
+                        </span>
+                      </div>
                     </div>
 
                     {cloudAuditResult.mode === 'skeleton_only' &&
                       cloudAuditResult.skeletonMissingPaths.length > 0 && (
                         <div className="rounded-xl border border-amber-200 bg-amber-50/75 p-3 text-[11px] text-amber-900">
-                          <div className="font-semibold">
-                            本次下载目录中缺少以下 {cloudAuditResult.skeletonMissingPaths.length} 个关键元数据文件：
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold">
+                              本次下载目录中缺少以下 {cloudAuditResult.skeletonMissingPaths.length} 个关键元数据文件：
+                            </span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await navigator.clipboard.writeText(
+                                  cloudAuditResult.skeletonMissingPaths.join('\n')
+                                );
+                                triggerCopiedPath('skel-missing:all', 1600);
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-sans text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                            >
+                              {copiedIssuePath === 'skel-missing:all' ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-600" />
+                                  已复制全部
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  复制全部
+                                </>
+                              )}
+                            </button>
                           </div>
-                          <div className="mt-1.5 max-h-32 overflow-y-auto space-y-0.5 font-mono text-[10px]">
+                          <div className="mt-1.5 max-h-32 overflow-y-auto space-y-1 font-mono text-[10px]">
                             {cloudAuditResult.skeletonMissingPaths.map((p) => (
-                              <div key={p}>• {p}</div>
+                              <div
+                                key={p}
+                                className="flex items-center justify-between gap-2 rounded px-1 py-0.5 hover:bg-amber-100/70"
+                              >
+                                <span className="min-w-0 truncate" title={p}>
+                                  • {p}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await navigator.clipboard.writeText(p);
+                                    triggerCopiedPath(`skel-missing:${p}`, 1600);
+                                  }}
+                                  title="复制路径"
+                                  className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-sans text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                                >
+                                  {copiedIssuePath === `skel-missing:${p}` ? (
+                                    <>
+                                      <Check className="h-3 w-3 text-emerald-600" />
+                                      已复制
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" />
+                                      复制路径
+                                    </>
+                                  )}
+                                </button>
+                              </div>
                             ))}
                           </div>
                         </div>
@@ -1087,7 +1185,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                         {cloudAuditResult.items.map((it, idx) => (
                           <div
                             key={`${it.sourceFileName}-${idx}`}
-                            className="list-row-interactive flex items-center justify-between gap-3 px-3 py-2 text-[11px]"
+                            className="list-row-interactive flex items-center justify-between gap-3 px-3.5 py-2.5 text-[11px]"
                           >
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -1106,7 +1204,10 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                                       ? '异常'
                                       : '未匹配'}
                                 </span>
-                                <span className="truncate font-mono text-slate-800">
+                                <span
+                                  className="truncate font-mono text-slate-800"
+                                  title={it.matchedCipherRelPath ?? it.sourceFileName}
+                                >
                                   {it.sourceFileName}
                                 </span>
                                 {it.isCriticalMeta && (
@@ -1120,11 +1221,69 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                                   </span>
                                 )}
                               </div>
+                              {it.matchedCipherRelPath && (
+                                <div
+                                  className="mt-0.5 truncate font-mono text-[10px] text-slate-400"
+                                  title={it.matchedCipherRelPath}
+                                >
+                                  路径：{it.matchedCipherRelPath}
+                                </div>
+                              )}
                               <div className="mt-0.5 text-[10px] text-slate-500">{it.reason}</div>
                             </div>
-                            <span className="shrink-0 font-mono text-[10px] text-slate-400">
-                              {formatBytes(it.actualSize)}
-                            </span>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <span className="font-mono text-[10px] text-slate-400">
+                                {formatBytes(it.actualSize)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await navigator.clipboard.writeText(it.sourceFileName);
+                                  triggerCopiedPath(`audit-res:name:${it.sourceFileName}:${idx}`, 1600);
+                                }}
+                                title="复制文件名（用于网盘搜索）"
+                                className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                              >
+                                {copiedIssuePath === `audit-res:name:${it.sourceFileName}:${idx}` ? (
+                                  <>
+                                    <Check className="h-3 w-3 text-emerald-600" />
+                                    已复制
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" />
+                                    复制名
+                                  </>
+                                )}
+                              </button>
+                              {it.matchedCipherRelPath && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await navigator.clipboard.writeText(it.matchedCipherRelPath!);
+                                    triggerCopiedPath(
+                                      `audit-res:path:${it.matchedCipherRelPath}:${idx}`,
+                                      1600
+                                    );
+                                  }}
+                                  title="复制完整密文相对路径"
+                                  className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                                >
+                                  {copiedIssuePath ===
+                                  `audit-res:path:${it.matchedCipherRelPath}:${idx}` ? (
+                                    <>
+                                      <Check className="h-3 w-3 text-emerald-600" />
+                                      已复制
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" />
+                                      复制路径
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -1319,7 +1478,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                               await navigator.clipboard.writeText(names);
                               triggerCopiedPath('cloud-del-all', 1800);
                             }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                           >
                             {copiedIssuePath === 'cloud-del-all' ? (
                               <>
@@ -1357,7 +1516,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                             return (
                               <div
                                 key={`${it.sourceFileName}-${idx}`}
-                                className="flex items-center justify-between gap-3 px-3 py-2.5 text-[11px]"
+                                className="list-row-interactive flex items-center justify-between gap-3 px-3.5 py-2.5 text-[11px]"
                               >
                                 <div className="min-w-0 flex-1">
                                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1402,7 +1561,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                                       await navigator.clipboard.writeText(it.sourceFileName);
                                       triggerCopiedPath(`cdel:${it.sourceFileName}:${idx}`, 1600);
                                     }}
-                                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10.5px] text-slate-600 hover:bg-slate-50"
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                                   >
                                     {copiedIssuePath === `cdel:${it.sourceFileName}:${idx}` ? (
                                       <>
@@ -1488,9 +1647,9 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
               )}
             </div>
             {placeResult.items.length > 0 && (
-              <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-200/80 bg-white/70 divide-y divide-slate-100">
+              <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-200/80 bg-white/75 divide-y divide-slate-100">
                 {placeResult.items.map((it, idx) => (
-                  <div key={`${it.sourceFileName}-${idx}`} className="list-row-interactive flex items-center justify-between gap-3 px-3 py-2 text-[11px]">
+                  <div key={`${it.sourceFileName}-${idx}`} className="list-row-interactive flex items-center justify-between gap-3 px-3.5 py-2.5 text-[11px]">
                     <div className="min-w-0 flex-1">
                       <div className="truncate font-mono text-slate-800">{it.sourceFileName}</div>
                       {it.targetCipherRelPath && (
@@ -1500,25 +1659,50 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                       )}
                       <div className="text-[10px] text-slate-500">{it.reason}</div>
                     </div>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                        it.status === 'placed'
-                          ? 'bg-emerald-100 text-emerald-700'
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const text = it.targetCipherRelPath ?? it.sourceFileName;
+                          await navigator.clipboard.writeText(text);
+                          triggerCopiedPath(`place:${text}:${idx}`, 1600);
+                        }}
+                        title={it.targetCipherRelPath ? '复制目标密文路径' : '复制文件名'}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                      >
+                        {copiedIssuePath ===
+                        `place:${it.targetCipherRelPath ?? it.sourceFileName}:${idx}` ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-600" />
+                            已复制
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            {it.targetCipherRelPath ? '复制路径' : '复制名'}
+                          </>
+                        )}
+                      </button>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          it.status === 'placed'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : it.status === 'already_exists'
+                              ? 'bg-slate-100 text-slate-600'
+                              : it.status === 'corrupted'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-red-100 text-red-700'
+                        }`}
+                      >
+                        {it.status === 'placed'
+                          ? '已归位'
                           : it.status === 'already_exists'
-                            ? 'bg-slate-100 text-slate-600'
+                            ? '已跳过'
                             : it.status === 'corrupted'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-red-100 text-red-700'
-                      }`}
-                    >
-                      {it.status === 'placed'
-                        ? '已归位'
-                        : it.status === 'already_exists'
-                          ? '已跳过'
-                          : it.status === 'corrupted'
-                            ? '校验异常'
-                            : '未匹配'}
-                    </span>
+                              ? '校验异常'
+                              : '未匹配'}
+                      </span>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1884,7 +2068,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                                 await navigator.clipboard.writeText(row.cipherRelPath);
                                 triggerCopiedPath(row.cipherRelPath, 1600);
                               }}
-                              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50"
+                              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                             >
                               {copiedIssuePath === row.cipherRelPath ? (
                                 <>
@@ -1936,7 +2120,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                         await navigator.clipboard.writeText(paths);
                         triggerCopiedPath('__ALL__', 1600);
                       }}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                     >
                       {copiedIssuePath === '__ALL__' ? (
                         <>
@@ -2028,11 +2212,11 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                 </div>
 
                 {topologyReport.issues.length > 0 && (
-                  <div className="max-h-60 overflow-y-auto rounded-xl border border-slate-200/80 bg-white/70 divide-y divide-slate-100">
+                  <div className="max-h-60 overflow-y-auto rounded-xl border border-slate-200/80 bg-white/75 divide-y divide-slate-100">
                     {topologyReport.issues.map((iss, idx) => (
                       <div
                         key={`${iss.code}-${iss.cipherRelPath}-${idx}`}
-                        className="list-row-interactive flex items-center justify-between gap-3 px-3 py-2 text-[11px]"
+                        className="list-row-interactive flex items-center justify-between gap-3 px-3.5 py-2.5 text-[11px]"
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
@@ -2057,7 +2241,7 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                             await navigator.clipboard.writeText(iss.cipherRelPath);
                             triggerCopiedPath(`topo:${iss.cipherRelPath}`, 1600);
                           }}
-                          className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50"
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                         >
                           {copiedIssuePath === `topo:${iss.cipherRelPath}` ? (
                             <>
@@ -2275,9 +2459,34 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                 {spotResult.hashMismatchPaths.length > 0 && (
                   <div className="text-[11px] text-amber-800">
                     <span className="font-medium">全内容 SHA-256 不一致或解密读取失败：</span>
-                    <ul className="mt-1 space-y-0.5 font-mono text-red-700">
+                    <ul className="mt-1 space-y-1 font-mono text-red-700">
                       {spotResult.hashMismatchPaths.map((p) => (
-                        <li key={`hash-${p}`}>• {p}</li>
+                        <li key={`hash-${p}`} className="flex items-center justify-between gap-2">
+                          <span className="min-w-0 truncate" title={p}>
+                            • {p}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await navigator.clipboard.writeText(p);
+                              triggerCopiedPath(`spot-hash:${p}`, 1600);
+                            }}
+                            title="复制路径"
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-sans text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                          >
+                            {copiedIssuePath === `spot-hash:${p}` ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-600" />
+                                已复制
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                复制路径
+                              </>
+                            )}
+                          </button>
+                        </li>
                       ))}
                     </ul>
                   </div>
@@ -2285,7 +2494,32 @@ export const RestoreVerifyView: React.FC<RestoreVerifyViewProps> = ({
                 {spotResult.unreadablePaths.length > 0 && (
                   <ul className="mt-1 space-y-1 font-mono text-[11px] text-red-700">
                     {spotResult.unreadablePaths.map((p) => (
-                      <li key={p}>• {p}</li>
+                      <li key={p} className="flex items-center justify-between gap-2">
+                        <span className="min-w-0 truncate" title={p}>
+                          • {p}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await navigator.clipboard.writeText(p);
+                            triggerCopiedPath(`spot-unread:${p}`, 1600);
+                          }}
+                          title="复制路径"
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-sans text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
+                        >
+                          {copiedIssuePath === `spot-unread:${p}` ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-600" />
+                              已复制
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              复制路径
+                            </>
+                          )}
+                        </button>
+                      </li>
                     ))}
                   </ul>
                 )}

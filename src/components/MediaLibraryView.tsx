@@ -10,21 +10,26 @@ import {
   CloudDownload,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   FileArchive,
   FileKey2,
   FileText,
   Film,
   Folder,
+  FolderInput,
   FolderSearch,
   FolderTree,
   Image as ImageIcon,
+  ImagePlus,
   Layers,
   LayoutGrid,
   Link2,
   List,
   Lock,
+  Music,
   Pause,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -40,6 +45,7 @@ import type {
   MediaFilterCategory,
   MediaItem,
   MediaSortBy,
+  MoveMediaResult,
   OffloadQueueAction,
   OnDemandDownloadGuide,
   SortOrder,
@@ -52,6 +58,7 @@ import { ESC_PRIORITY, useEscClose } from '../utils/escManager';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ImportMediaModal } from './ImportMediaModal';
 import { MediaPreviewModal } from './MediaPreviewModal';
+import { MoveMediaModal } from './MoveMediaModal';
 
 interface MediaLibraryViewProps {
   vault: VaultWithStatus;
@@ -80,6 +87,8 @@ interface MediaLibraryViewProps {
   onPauseScan: () => void;
   onRevealInFinder: (item: MediaItem) => void;
   onToggleFavorite: (mediaId: string) => Promise<void>;
+  onUpdateMediaItem?: (updated: MediaItem) => void;
+  onMoveMediaCompleted?: () => Promise<void>;
   onSetMediaTags: (mediaId: string, tagIds: string[]) => Promise<void>;
   onCreateAndAttachTag: (mediaId: string, name: string) => Promise<void>;
   onSyncCipherMappings: () => Promise<MappingSyncResult>;
@@ -97,6 +106,7 @@ const CATEGORY_LABELS: Record<MediaFilterCategory, string> = {
   all: '全部媒体',
   photos: '图片',
   videos: '视频',
+  audio: '音频',
   files: '文档/压缩包',
   favorites: '收藏',
   recent: '最近新增',
@@ -138,6 +148,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onPauseScan,
   onRevealInFinder,
   onToggleFavorite,
+  onUpdateMediaItem,
+  onMoveMediaCompleted,
   onSetMediaTags,
   onCreateAndAttachTag,
   onSyncCipherMappings,
@@ -158,6 +170,26 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [mapSyncFeedback, setMapSyncFeedback] = useState<string | null>(null);
   const [downloadGuide, setDownloadGuide] = useState<OnDemandDownloadGuide | null>(null);
   const [copiedGuide, setCopiedGuide] = useState(false);
+  const [thumbVersions, setThumbVersions] = useState<Record<string, number>>({});
+  const [editingSourceUrl, setEditingSourceUrl] = useState(false);
+  const [sourceUrlDraft, setSourceUrlDraft] = useState('');
+  const [savingSourceUrl, setSavingSourceUrl] = useState(false);
+  const [sourceUrlError, setSourceUrlError] = useState<string | null>(null);
+  const [sourceUrlNotice, setSourceUrlNotice] = useState<string | null>(null);
+  const [updatingCover, setUpdatingCover] = useState(false);
+  const [coverError, setCoverError] = useState<string | null>(null);
+
+  const getThumbUrl = (mediaId: string) => {
+    const v = thumbVersions[mediaId] ?? 0;
+    return `mv-thumb://${mediaId}${v > 0 ? `?v=${v}` : ''}`;
+  };
+
+  const handleMediaItemUpdated = (updated: MediaItem, bumpThumb = false) => {
+    if (bumpThumb) {
+      setThumbVersions((prev) => ({ ...prev, [updated.id]: (prev[updated.id] ?? 0) + 1 }));
+    }
+    onUpdateMediaItem?.(updated);
+  };
   const [checkingLock, setCheckingLock] = useState(false);
   const [lockCheckFeedback, setLockCheckFeedback] = useState<string | null>(null);
   const [syncSpinning, setSyncSpinning] = useState(false);
@@ -174,6 +206,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [pendingDeleteCloudIds, setPendingDeleteCloudIds] = useState<string[] | null>(null);
   const [deletingAction, setDeletingAction] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [pendingMoveItems, setPendingMoveItems] = useState<MediaItem[] | null>(null);
   const [batchFeedback, setBatchFeedback] = useState<{
     text: string;
     showQueueLink?: boolean;
@@ -183,13 +216,16 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   useEscClose(Boolean(downloadGuide), () => setDownloadGuide(null), false, ESC_PRIORITY.MODAL);
   useEscClose(showBatchDownloadModal, () => setShowBatchDownloadModal(false), false, ESC_PRIORITY.MODAL);
 
-  // Reset folder when switching vaults
+  useEffect(() => {
+    setEditingSourceUrl(false);
+    setSourceUrlError(null);
+    setSourceUrlNotice(null);
+    setCoverError(null);
+  }, [selectedId]);
+
+  // Reset folder, format filter, cross-category multi-selection & stale notices when switching vault, category, or tag
   useEffect(() => {
     setCurrentFolder('');
-  }, [vault.id]);
-
-  // Reset format filter, cross-category multi-selection & stale notices when switching vault, category, or tag
-  useEffect(() => {
     setFormatFilter('all');
     setCheckedMediaIds(new Set());
     setCheckedMissingIds(new Set());
@@ -197,11 +233,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     setBatchFeedback(null);
   }, [vault.id, category, activeTag?.id]);
 
-  // Immediately dismiss preview & import modals when vault locks so they never reappear on unlock
+  // Immediately dismiss preview & import/move modals when vault locks so they never reappear on unlock
   useEffect(() => {
     if (vault.lockState !== 'unlocked') {
       setPreviewId(null);
       setShowImportModal(false);
+      setPendingMoveItems(null);
     }
   }, [vault.lockState]);
 
@@ -706,6 +743,35 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               )}
               <button
                 type="button"
+                disabled={checkedMediaIds.size === 0 || Boolean(vault.isReadOnlyMount)}
+                onClick={() => {
+                  const movable = visibleFiles.filter(
+                    (f) =>
+                      checkedMediaIds.has(f.id) &&
+                      f.lifecycleState === 'active' &&
+                      f.storageTier === 'local'
+                  );
+                  if (movable.length === 0) {
+                    setBatchFeedback({
+                      text: '所选文件均已云端归档或缺失，仅本地文件支持移动文件夹。',
+                      showQueueLink: false
+                    });
+                    return;
+                  }
+                  setPendingMoveItems(movable);
+                }}
+                className="btn-base btn-secondary h-7 px-2.5 text-[11.5px]"
+                title={
+                  vault.isReadOnlyMount
+                    ? '只读挂载模式下无法移动文件'
+                    : '将选中的本地文件移动到保险库内其他文件夹'
+                }
+              >
+                <FolderInput className="h-3.5 w-3.5" />
+                移动到 ({checkedMediaIds.size})
+              </button>
+              <button
+                type="button"
                 disabled={checkedMediaIds.size === 0}
                 onClick={async () => {
                   const selected = visibleFiles.filter((f) => checkedMediaIds.has(f.id));
@@ -1099,7 +1165,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-slate-100 ring-1 ring-slate-900/6">
                           {item.hasThumbnail ? (
                             <img
-                              src={`mv-thumb://${item.id}`}
+                              src={getThumbUrl(item.id)}
                               alt={item.fileName}
                               loading="lazy" decoding="async"
                               className={`h-full w-full object-cover ${
@@ -1110,6 +1176,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             <div className="flex h-full w-full items-center justify-center text-slate-400">
                               {item.mediaType === 'video' ? (
                                 <Film className="h-4 w-4" />
+                              ) : item.mediaType === 'audio' ? (
+                                <Music className="h-4 w-4 text-violet-500" />
                               ) : item.mediaType === 'file' ? (
                                 isArchiveFile(item.mimeExt) ? (
                                   <FileArchive className="h-4 w-4 text-slate-600" />
@@ -1126,6 +1194,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                               <Film className="h-2.5 w-2.5" />
                             </span>
                           )}
+                          {item.mediaType === 'audio' && item.hasThumbnail && (
+                            <span className="absolute bottom-0.5 right-0.5 rounded bg-black/70 p-0.5 text-white">
+                              <Music className="h-2.5 w-2.5" />
+                            </span>
+                          )}
                         </div>
 
                         <div className="min-w-0 flex-1">
@@ -1136,6 +1209,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             >
                               {item.fileName}
                             </span>
+                            {item.sourceUrl && (
+                              <span title={`来源：${item.sourceUrl}`}>
+                                <Link2 className="h-3 w-3 shrink-0 text-sky-500" />
+                              </span>
+                            )}
                             {item.isFavorite && (
                               <Star className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400" />
                             )}
@@ -1207,7 +1285,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         <span className="rounded bg-slate-900/6 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700">
                           {item.mimeExt.replace('.', '').toUpperCase()}
                         </span>
-                        {item.mediaType === 'video' && item.durationSec ? (
+                        {(item.mediaType === 'video' || item.mediaType === 'audio') &&
+                        item.durationSec ? (
                           <span className="ml-1.5 font-mono tabular-nums text-slate-400">
                             {formatDuration(item.durationSec)}
                           </span>
@@ -1309,7 +1388,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                     <div className="relative aspect-square w-full overflow-hidden bg-slate-100">
                       {item.hasThumbnail ? (
                         <img
-                          src={`mv-thumb://${item.id}`}
+                          src={getThumbUrl(item.id)}
                           alt={item.fileName}
                           loading="lazy" decoding="async"
                           className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${
@@ -1320,6 +1399,15 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-slate-300">
                           {item.mediaType === 'video' ? (
                             <Film className="h-8 w-8" />
+                          ) : item.mediaType === 'audio' ? (
+                            <>
+                              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-violet-500/12 text-violet-600">
+                                <Music className="h-5 w-5" />
+                              </div>
+                              <span className="rounded bg-slate-900/[0.07] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600">
+                                {item.mimeExt.replace('.', '').toUpperCase()}
+                              </span>
+                            </>
                           ) : item.mediaType === 'file' ? (
                             <>
                               <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-slate-900/[0.06] text-slate-700">
@@ -1343,6 +1431,22 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
                           <Film className="h-2.5 w-2.5" />
                           {formatDuration(item.durationSec)}
+                        </span>
+                      )}
+
+                      {item.mediaType === 'audio' && (
+                        <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                          <Music className="h-2.5 w-2.5" />
+                          {item.durationSec !== null ? formatDuration(item.durationSec) : '音频'}
+                        </span>
+                      )}
+
+                      {item.sourceUrl && (
+                        <span
+                          title={`来源链接：${item.sourceUrl}`}
+                          className="absolute bottom-1.5 left-1.5 inline-flex items-center justify-center rounded-md bg-black/65 p-1 text-sky-300"
+                        >
+                          <Link2 className="h-2.5 w-2.5" />
                         </span>
                       )}
 
@@ -1493,10 +1597,10 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             </button>
           </div>
 
-          <div className="h-44 w-full shrink-0 overflow-hidden rounded-xl bg-slate-100">
+          <div className="group relative h-44 w-full shrink-0 overflow-hidden rounded-xl bg-slate-100">
             {selectedItem.hasThumbnail ? (
               <img
-                src={`mv-thumb://${selectedItem.id}`}
+                src={getThumbUrl(selectedItem.id)}
                 alt={selectedItem.fileName}
                 onClick={() => setPreviewId(selectedItem.id)}
                 className="h-full w-full cursor-pointer object-contain"
@@ -1506,7 +1610,16 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 onClick={() => setPreviewId(selectedItem.id)}
                 className="flex h-full w-full cursor-pointer flex-col items-center justify-center gap-2 text-slate-300"
               >
-                {selectedItem.mediaType === 'file' ? (
+                {selectedItem.mediaType === 'audio' ? (
+                  <>
+                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-500/12 text-violet-600">
+                      <Music className="h-6 w-6" />
+                    </div>
+                    <span className="rounded-md bg-slate-900/[0.07] px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600">
+                      {selectedItem.mimeExt.replace('.', '').toUpperCase()}
+                    </span>
+                  </>
+                ) : selectedItem.mediaType === 'file' ? (
                   <>
                     <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-900/[0.06] text-slate-700">
                       {isArchiveFile(selectedItem.mimeExt) ? (
@@ -1526,7 +1639,67 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 )}
               </div>
             )}
+            {selectedItem.mediaType === 'audio' && (
+              <div className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1.5 bg-gradient-to-t from-black/75 via-black/40 to-transparent p-2 opacity-0 transition-opacity group-hover:opacity-100">
+                <button
+                  type="button"
+                  disabled={updatingCover}
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    setCoverError(null);
+                    try {
+                      const picked = await window.mediaVault.pickCoverImage(
+                        `为「${selectedItem.fileName}」选择封面图片`
+                      );
+                      if (!picked) return;
+                      setUpdatingCover(true);
+                      const updated = await window.mediaVault.setMediaCustomCover(
+                        selectedItem.id,
+                        picked
+                      );
+                      if (updated) handleMediaItemUpdated(updated, true);
+                    } catch (err) {
+                      setCoverError(err instanceof Error ? err.message : '设置封面失败');
+                    } finally {
+                      setUpdatingCover(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-white/20 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-md hover:bg-white/30 disabled:opacity-50"
+                >
+                  <ImagePlus className="h-3 w-3" />
+                  {selectedItem.hasThumbnail ? '更换封面' : '上传封面'}
+                </button>
+                {selectedItem.hasCustomThumbnail && (
+                  <button
+                    type="button"
+                    disabled={updatingCover}
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      setCoverError(null);
+                      setUpdatingCover(true);
+                      try {
+                        const updated = await window.mediaVault.clearMediaCustomCover(
+                          selectedItem.id
+                        );
+                        if (updated) handleMediaItemUpdated(updated, true);
+                      } catch (err) {
+                        setCoverError(err instanceof Error ? err.message : '清除封面失败');
+                      } finally {
+                        setUpdatingCover(false);
+                      }
+                    }}
+                    title="清除自定义封面"
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-500/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
+          {coverError && (
+            <div className="mt-1.5 text-[11px] text-rose-600">{coverError}</div>
+          )}
 
           <div className="mt-3 flex items-start justify-between gap-2">
             <h3 className="break-all text-[14px] font-semibold text-slate-900">
@@ -1611,6 +1784,19 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   }`}
                 >
                   <Star className={`h-3.5 w-3.5 ${selectedItem.isFavorite ? 'fill-amber-400 text-amber-500' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(vault.isReadOnlyMount)}
+                  onClick={() => setPendingMoveItems([selectedItem])}
+                  title={
+                    vault.isReadOnlyMount
+                      ? '只读挂载模式下无法移动文件'
+                      : '移动到其他文件夹'
+                  }
+                  className="btn-base btn-secondary px-2.5 disabled:opacity-45"
+                >
+                  <FolderInput className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
@@ -1781,9 +1967,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   ? '图片'
                   : selectedItem.mediaType === 'video'
                     ? '视频'
-                    : isArchiveFile(selectedItem.mimeExt)
-                      ? '压缩包'
-                      : '文档'}{' '}
+                    : selectedItem.mediaType === 'audio'
+                      ? '音频'
+                      : isArchiveFile(selectedItem.mimeExt)
+                        ? '压缩包'
+                        : '文档'}{' '}
                 ({selectedItem.mimeExt})
               </dd>
             </div>
@@ -1799,10 +1987,176 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 </dd>
               </div>
             )}
-            {selectedItem.mediaType === 'video' && (
+            {(selectedItem.mediaType === 'video' || selectedItem.mediaType === 'audio') && (
               <div className="flex justify-between">
                 <dt className="text-slate-400">时长</dt>
                 <dd className="text-slate-800">{formatDuration(selectedItem.durationSec)}</dd>
+              </div>
+            )}
+            {(selectedItem.mediaType === 'audio' || selectedItem.sourceUrl) && (
+              <div className="rounded-xl border border-slate-900/8 bg-slate-50/80 p-2.5">
+                <div className="flex items-center justify-between gap-1.5">
+                  <dt className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] font-medium text-slate-500">
+                    <Link2 className="h-3 w-3 shrink-0" />
+                    <span>来源链接</span>
+                  </dt>
+                  {!editingSourceUrl && (
+                    <div className="flex shrink-0 items-center gap-1">
+                      {selectedItem.sourceUrl && selectedItem.mediaType === 'audio' && (
+                        <button
+                          type="button"
+                          disabled={updatingCover}
+                          onClick={async () => {
+                            setCoverError(null);
+                            setSourceUrlNotice(null);
+                            setUpdatingCover(true);
+                            try {
+                              const res = await window.mediaVault.fetchMediaCoverFromSourceUrl(
+                                selectedItem.id
+                              );
+                              if (res.item && res.coverStatus === 'fetched') {
+                                handleMediaItemUpdated(res.item, true);
+                                setSourceUrlNotice('已从来源链接提取封面');
+                              } else {
+                                setSourceUrlNotice('未能从该链接提取封面，可手动上传');
+                              }
+                            } catch (err) {
+                              setCoverError(err instanceof Error ? err.message : '提取封面失败');
+                            } finally {
+                              setUpdatingCover(false);
+                            }
+                          }}
+                          title="从来源链接重新提取封面"
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-2.5 w-2.5 shrink-0 ${updatingCover ? 'animate-spin' : ''}`}
+                          />
+                          <span>提取封面</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSourceUrlDraft(selectedItem.sourceUrl ?? '');
+                          setSourceUrlError(null);
+                          setSourceUrlNotice(null);
+                          setEditingSourceUrl(true);
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+                      >
+                        <Pencil className="h-2.5 w-2.5 shrink-0" />
+                        <span>{selectedItem.sourceUrl ? '编辑' : '添加'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {editingSourceUrl ? (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setSavingSourceUrl(true);
+                      setSourceUrlError(null);
+                      setSourceUrlNotice(null);
+                      try {
+                        const res = await window.mediaVault.updateMediaSourceUrl(
+                          selectedItem.id,
+                          sourceUrlDraft.trim() || null
+                        );
+                        if (res.item) {
+                          handleMediaItemUpdated(res.item, res.coverStatus === 'fetched');
+                        }
+                        if (res.coverStatus === 'fetched') {
+                          setSourceUrlNotice('已保存链接并自动提取封面');
+                        } else if (res.coverStatus === 'kept_custom') {
+                          setSourceUrlNotice('已保存链接（保留了自定义封面）');
+                        } else if (res.coverStatus === 'failed') {
+                          setSourceUrlNotice('已保存链接，未能自动提取封面，可手动上传');
+                        }
+                        setEditingSourceUrl(false);
+                      } catch (err) {
+                        setSourceUrlError(
+                          err instanceof Error ? err.message : '保存来源链接失败'
+                        );
+                      } finally {
+                        setSavingSourceUrl(false);
+                      }
+                    }}
+                    className="mt-2 space-y-1.5"
+                  >
+                    <input
+                      type="url"
+                      value={sourceUrlDraft}
+                      onChange={(e) => setSourceUrlDraft(e.target.value)}
+                      placeholder="https://...（保存后自动提取封面）"
+                      autoFocus
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11.5px] text-slate-800 focus:border-slate-400 focus:outline-none"
+                    />
+                    {sourceUrlError && (
+                      <div className="text-[11px] text-rose-600">{sourceUrlError}</div>
+                    )}
+                    <div className="flex justify-end gap-1.5">
+                      <button
+                        type="button"
+                        disabled={savingSourceUrl}
+                        onClick={() => {
+                          setEditingSourceUrl(false);
+                          setSourceUrlError(null);
+                        }}
+                        className="rounded-md px-2 py-0.5 text-[11px] text-slate-500 hover:bg-slate-200/70"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingSourceUrl}
+                        className="btn-base btn-primary h-6 px-2.5 text-[11px]"
+                      >
+                        {savingSourceUrl
+                          ? sourceUrlDraft.trim()
+                            ? '提取封面中...'
+                            : '保存中...'
+                          : '保存'}
+                      </button>
+                    </div>
+                  </form>
+                ) : selectedItem.sourceUrl ? (
+                  <dd className="mt-1.5 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void window.mediaVault.openExternalUrl(selectedItem.sourceUrl!)}
+                      title={selectedItem.sourceUrl}
+                      className="min-w-0 flex-1 truncate text-left text-[11.5px] text-sky-600 underline decoration-sky-500/40 underline-offset-2 hover:text-sky-700"
+                    >
+                      {selectedItem.sourceUrl}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText(selectedItem.sourceUrl!, 'sourceUrl')}
+                      title="复制来源链接"
+                      className="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+                    >
+                      {copiedKey === 'sourceUrl' ? (
+                        <Check className="h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void window.mediaVault.openExternalUrl(selectedItem.sourceUrl!)}
+                      title="在浏览器中打开"
+                      className="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                    </button>
+                  </dd>
+                ) : (
+                  <dd className="mt-1 text-[11px] text-slate-400">未填写（添加后自动提取封面）</dd>
+                )}
+                {sourceUrlNotice && !editingSourceUrl && (
+                  <div className="mt-1.5 text-[11px] text-emerald-600">{sourceUrlNotice}</div>
+                )}
               </div>
             )}
             <div className="flex justify-between">
@@ -1828,10 +2182,29 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </dd>
             </div>
             {selectedItem.contentSha256 && (
-              <div>
-                <dt className="text-slate-400">内容哈希 (SHA-256)</dt>
-                <dd className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
-                  {selectedItem.contentSha256}
+              <div className="flex items-center justify-between gap-2">
+                <dt className="shrink-0 text-slate-400">SHA-256</dt>
+                <dd className="flex min-w-0 items-center gap-1">
+                  <span
+                    title={selectedItem.contentSha256}
+                    className="font-mono text-[11px] text-slate-600"
+                  >
+                    {selectedItem.contentSha256.length > 16
+                      ? `${selectedItem.contentSha256.slice(0, 8)}…${selectedItem.contentSha256.slice(-8)}`
+                      : selectedItem.contentSha256}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText(selectedItem.contentSha256!, 'contentSha256')}
+                    title="复制完整 SHA-256"
+                    className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+                  >
+                    {copiedKey === 'contentSha256' ? (
+                      <Check className="h-3 w-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                  </button>
                 </dd>
               </div>
             )}
@@ -2106,11 +2479,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                           <button
                             type="button"
                             onClick={() => void handleCopyText(cipherName, `row-name-${it.id}`)}
-                            className="shrink-0 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-sans text-slate-500 hover:bg-slate-900/5 hover:text-slate-800"
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-sans text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                           >
                             {copiedKey === `row-name-${it.id}` ? (
                               <>
-                                <Check className="h-3 w-3 text-emerald-500" />
+                                <Check className="h-3 w-3 text-emerald-600" />
                                 已复制
                               </>
                             ) : (
@@ -2126,11 +2499,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                           <button
                             type="button"
                             onClick={() => void handleCopyText(cipherPath, `row-path-${it.id}`)}
-                            className="shrink-0 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-sans text-slate-500 hover:bg-slate-900/5 hover:text-slate-800"
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-sans text-[10.5px] text-slate-600 transition-colors hover:bg-slate-50"
                           >
                             {copiedKey === `row-path-${it.id}` ? (
                               <>
-                                <Check className="h-3 w-3 text-emerald-500" />
+                                <Check className="h-3 w-3 text-emerald-600" />
                                 已复制
                               </>
                             ) : (
@@ -2333,9 +2706,45 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         />
       )}
 
+      {pendingMoveItems && pendingMoveItems.length > 0 && (
+        <MoveMediaModal
+          vault={vault}
+          items={pendingMoveItems}
+          initialSubDir={browseMode === 'folder' ? currentFolder : ''}
+          onClose={() => setPendingMoveItems(null)}
+          onMoved={(result: MoveMediaResult, destLabel: string) => {
+            setCheckedMediaIds(new Set());
+            setMultiSelectMode(false);
+            const parts: string[] = [];
+            if (result.movedCount > 0) {
+              parts.push(`已将 ${result.movedCount} 个文件移动至 ${destLabel}`);
+            }
+            if (result.renamedCount > 0) {
+              parts.push(`自动重命名 ${result.renamedCount} 项避开同名冲突`);
+            }
+            if (result.skippedSameDirCount > 0) {
+              parts.push(`跳过 ${result.skippedSameDirCount} 项已在目标目录的文件`);
+            }
+            if (result.failedCount > 0) {
+              parts.push(
+                `失败 ${result.failedCount} 项${result.firstError ? `（${result.firstError}）` : ''}`
+              );
+            }
+            if (parts.length > 0) {
+              setBatchFeedback({
+                text: `${parts.join('，')}（收藏、标签、封面与来源链接已保留）。`,
+                showQueueLink: false
+              });
+            }
+            void onMoveMediaCompleted?.();
+          }}
+        />
+      )}
+
       {previewIndex >= 0 && visibleFiles[previewIndex] && (
         <MediaPreviewModal
           item={visibleFiles[previewIndex]}
+          thumbVersion={thumbVersions[visibleFiles[previewIndex].id] ?? 0}
           hasPrev={previewIndex > 0}
           hasNext={previewIndex < visibleFiles.length - 1}
           onPrev={() => setPreviewId(visibleFiles[previewIndex - 1].id)}
@@ -2343,6 +2752,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           onClose={() => setPreviewId(null)}
           onReveal={onRevealInFinder}
           onOpenDownloadGuide={(it) => void handleOpenDownloadGuide(it.id)}
+          onItemUpdated={handleMediaItemUpdated}
         />
       )}
     </div>

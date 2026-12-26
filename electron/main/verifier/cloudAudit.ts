@@ -36,17 +36,19 @@ function shuffleFisherYates<T>(arr: T[]): T[] {
 }
 
 function isCloudAuditCandidateFile(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
   return (
-    fileName.endsWith('.c9r') ||
-    fileName.endsWith('.c9s') ||
-    fileName.endsWith('.cryptomator') ||
-    fileName.endsWith('.bkup')
+    lower.endsWith('.c9r') ||
+    lower.endsWith('.c9s') ||
+    lower.endsWith('.cryptomator') ||
+    lower.endsWith('.bkup')
   );
 }
 
 async function collectCloudCipherFilesAsync(
   dir: string,
-  pushUnique: (fp: string) => void
+  pushUnique: (fp: string) => void,
+  extraKnownNames?: Set<string>
 ): Promise<void> {
   let entries;
   try {
@@ -59,8 +61,16 @@ async function collectCloudCipherFilesAsync(
     if (e.isSymbolicLink()) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      await collectCloudCipherFilesAsync(full, pushUnique);
-    } else if (e.isFile() && isCloudAuditCandidateFile(e.name)) {
+      await collectCloudCipherFilesAsync(full, pushUnique, extraKnownNames);
+    } else if (
+      e.isFile() &&
+      (isCloudAuditCandidateFile(e.name) ||
+        Boolean(
+          extraKnownNames &&
+            (extraKnownNames.has(e.name) ||
+              extraKnownNames.has(normalizeDownloadedBaseName(e.name)))
+        ))
+    ) {
       pushUnique(full);
     }
   }
@@ -68,7 +78,7 @@ async function collectCloudCipherFilesAsync(
 
 async function expandSourcePathsAsync(
   sourcePaths: string[],
-  options?: { allowAnySingleFile?: boolean }
+  options?: { allowAnySingleFile?: boolean; extraKnownNames?: Set<string> }
 ): Promise<string[]> {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -87,11 +97,19 @@ async function expandSourcePathsAsync(
       continue;
     }
     if (stat.isDirectory()) {
-      await collectCloudCipherFilesAsync(sp, pushUnique);
+      await collectCloudCipherFilesAsync(sp, pushUnique, options?.extraKnownNames);
     } else if (stat.isFile()) {
       const base = path.basename(sp);
       if (shouldIgnoreEntry(base)) continue;
-      if (options?.allowAnySingleFile || isCloudAuditCandidateFile(base)) {
+      if (
+        options?.allowAnySingleFile ||
+        isCloudAuditCandidateFile(base) ||
+        Boolean(
+          options?.extraKnownNames &&
+            (options.extraKnownNames.has(base) ||
+              options.extraKnownNames.has(normalizeDownloadedBaseName(base)))
+        )
+      ) {
         pushUnique(sp);
       }
     }
@@ -121,11 +139,19 @@ function mergeByBaseNameCandidates(
 }
 
 function filterValidSnapshotEntries(
-  rawEntries: Map<string, SnapshotEntryLite>
+  rawEntries: Map<string, SnapshotEntryLite>,
+  noiseCipherSet?: Set<string>
 ): Map<string, SnapshotEntryLite> {
   const filtered = new Map<string, SnapshotEntryLite>();
   for (const [relPath, entry] of rawEntries.entries()) {
     if (shouldIgnoreEntry(path.posix.basename(relPath))) continue;
+    if (
+      noiseCipherSet &&
+      noiseCipherSet.has(relPath) &&
+      !(entry.isCriticalMeta || isCriticalCipherMeta(relPath))
+    ) {
+      continue;
+    }
     filtered.set(relPath, entry);
   }
   return filtered;
@@ -205,7 +231,11 @@ export function generateCloudAuditPlan(
   }
 
   const latest = snapshots[0];
-  const entries = filterValidSnapshotEntries(db.getSnapshotEntriesMap(latest.snapshotId));
+  const noiseCipherSet = db.getSystemNoiseCipherSet(vaultId);
+  const entries = filterValidSnapshotEntries(
+    db.getSnapshotEntriesMap(latest.snapshotId),
+    noiseCipherSet
+  );
   const auditMap = db.getCloudAuditMap(vaultId);
   const stats = computeCoverageStats(entries, auditMap);
 
@@ -398,8 +428,19 @@ export async function verifyDownloadedCloudSamples(
   }
 
   const latest = snapshots[0];
-  const entries = filterValidSnapshotEntries(db.getSnapshotEntriesMap(latest.snapshotId));
+  const noiseCipherSet = db.getSystemNoiseCipherSet(vaultId);
+  const entries = filterValidSnapshotEntries(
+    db.getSnapshotEntriesMap(latest.snapshotId),
+    noiseCipherSet
+  );
   const skeletonOnly = Boolean(options?.skeletonOnly);
+
+  const noiseBaseNames = new Set<string>();
+  for (const relPath of noiseCipherSet) {
+    if (!isCriticalCipherMeta(relPath)) {
+      noiseBaseNames.add(path.posix.basename(relPath));
+    }
+  }
 
   const isUnlocked = inspectVaultStatus(vault).lockState === 'unlocked';
   const plainNameMap = isUnlocked ? db.getCipherToPlainNameMap(vaultId) : new Map<string, string>();
@@ -418,7 +459,10 @@ export async function verifyDownloadedCloudSamples(
     byBaseName.set(base, list);
   }
 
-  const rawPaths = await expandSourcePathsAsync(sourcePaths, { allowAnySingleFile: true });
+  const rawPaths = await expandSourcePathsAsync(sourcePaths, {
+    allowAnySingleFile: true,
+    extraKnownNames: new Set(byBaseName.keys())
+  });
   const candidateFiles: Array<{ srcPath: string; fileName: string; size: number }> = [];
   let totalBytes = 0;
 
@@ -485,6 +529,13 @@ export async function verifyDownloadedCloudSamples(
       const candidates = mergeByBaseNameCandidates(byBaseName, fileName, normalizedName);
 
       if (candidates.length === 0) {
+        // Silently skip recognized macOS system noise ciphers (e.g. encrypted .DS_Store)
+        // which are intentionally ignored by change batches so they never cause false corruption alerts
+        if (noiseBaseNames.has(fileName) || noiseBaseNames.has(normalizedName)) {
+          processedFiles += 1;
+          emitProgress(false);
+          return;
+        }
         totalCheckedBytes += size;
         unmatchedCount += 1;
         items.push({
@@ -689,17 +740,28 @@ export async function analyzeDownloadedCloudFilesForDeletion(
   const vault = db.getVault(vaultId);
   if (!vault) throw new Error('保险库不存在');
 
+  const noiseCipherSet = db.getSystemNoiseCipherSet(vaultId);
+  const noiseBaseNameToRel = new Map<string, string>();
+  for (const relPath of noiseCipherSet) {
+    if (!isCriticalCipherMeta(relPath)) {
+      noiseBaseNameToRel.set(path.posix.basename(relPath), relPath);
+    }
+  }
+
   const snapshots = db.listConfirmedSnapshots(vaultId);
   const latest = snapshots[0] ?? null;
   const latestEntries = latest
-    ? filterValidSnapshotEntries(db.getSnapshotEntriesMap(latest.snapshotId))
+    ? filterValidSnapshotEntries(db.getSnapshotEntriesMap(latest.snapshotId), noiseCipherSet)
     : new Map<string, SnapshotEntryLite>();
 
   const pendingBatch = db
     .listChangeBatches(vaultId)
     .find((b) => b.status === 'pending_upload');
   const pendingEntries = pendingBatch
-    ? filterValidSnapshotEntries(db.getSnapshotEntriesMap(pendingBatch.targetSnapshotId))
+    ? filterValidSnapshotEntries(
+        db.getSnapshotEntriesMap(pendingBatch.targetSnapshotId),
+        noiseCipherSet
+      )
     : new Map<string, SnapshotEntryLite>();
 
   const offloadedMap = db.getOffloadedCiphersMap(vaultId);
@@ -869,6 +931,25 @@ export async function analyzeDownloadedCloudFilesForDeletion(
               '检测到百度网盘同步冲突时间戳后缀（_YYYYMMDD_HHMMSS），但其哈希未匹配到已知过期旧版本，请人工核实正版文件完整性后再决定是否删除'
           };
         }
+        return;
+      }
+
+      // 0b. Recognized macOS system noise ciphers (e.g. encrypted .DS_Store)
+      const noiseRel =
+        noiseBaseNameToRel.get(fileName) ??
+        noiseBaseNameToRel.get(normalizedName) ??
+        (hasConflictTimestamp ? noiseBaseNameToRel.get(conflictStrippedName) : undefined);
+      if (noiseRel && !latestHit && !pendingHit && !offloadedHit) {
+        results[idx] = {
+          sourceFileName: fileName,
+          actualSize: size,
+          verdict: 'safe_to_delete',
+          matchedCipherRelPath: noiseRel,
+          matchedPlainName: '.DS_Store（macOS 系统缓存）',
+          deletedInBatchNumber: null,
+          reason:
+            '已识别为 macOS 系统缓存文件（如 .DS_Store）对应的密文，已从变更批次中自动忽略，可安全删除（不影响任何媒体文件与保险库解锁）'
+        };
         return;
       }
 

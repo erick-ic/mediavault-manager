@@ -38,6 +38,23 @@ const VIDEO_EXTS = new Set([
   '.mts'
 ]);
 
+const AUDIO_EXTS = new Set([
+  '.mp3',
+  '.m4a',
+  '.aac',
+  '.flac',
+  '.wav',
+  '.ogg',
+  '.opus',
+  '.wma',
+  '.aiff',
+  '.aif',
+  '.alac',
+  '.ape',
+  '.amr',
+  '.mka'
+]);
+
 const FILE_EXTS = new Set([
   // Documents & text
   '.txt',
@@ -105,6 +122,9 @@ export function classifyMediaExt(fileName: string): { mediaType: MediaType; ext:
   }
   if (VIDEO_EXTS.has(ext)) {
     return { mediaType: 'video', ext };
+  }
+  if (AUDIO_EXTS.has(ext)) {
+    return { mediaType: 'audio', ext };
   }
   if (FILE_EXTS.has(ext)) {
     return { mediaType: 'file', ext };
@@ -256,7 +276,77 @@ export async function extractMediaMetadata(
   if (mediaType === 'video') {
     return extractVideoMetadata(fullPath, signal);
   }
+  if (mediaType === 'audio') {
+    return extractAudioMetadata(fullPath, signal);
+  }
   return { width: null, height: null, durationSec: null, thumbnailJpeg: null };
+}
+
+/**
+ * Normalizes an in-memory image buffer (e.g. fetched from a share URL) into a 480px JPEG thumbnail.
+ */
+export async function normalizeCoverImageBufferToJpeg(inputBuf: Buffer): Promise<Buffer> {
+  if (!inputBuf || inputBuf.length === 0) {
+    throw new Error('封面图片数据为空');
+  }
+  if (inputBuf.length > MAX_SHARP_BUFFER_BYTES) {
+    throw new Error('封面图片体积过大');
+  }
+  const jpeg = await sharp(inputBuf, {
+    failOn: 'none',
+    limitInputPixels: SHARP_MAX_INPUT_PIXELS
+  })
+    .rotate()
+    .resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 82, mozjpeg: true })
+    .toBuffer();
+  if (!jpeg || jpeg.length === 0) {
+    throw new Error('生成封面缩略图失败');
+  }
+  return jpeg;
+}
+
+/**
+ * Generates a normalized JPEG cover thumbnail from a user-selected local image file
+ * (used for custom audio cover art). Reads into memory first to avoid holding OS file handles.
+ */
+export async function generateCoverThumbnailJpeg(imagePath: string): Promise<Buffer> {
+  const resolved = path.resolve(imagePath);
+  const stat = await fs.promises.stat(resolved);
+  if (!stat.isFile()) {
+    throw new Error('所选封面不是有效文件');
+  }
+  if (stat.size > MAX_SHARP_BUFFER_BYTES) {
+    throw new Error('封面图片体积过大，请选择 120MB 以内的图片');
+  }
+
+  if (process.platform === 'darwin' && isHeifExt(resolved)) {
+    const buf = await transcodeHeicToJpegBuffer(resolved, { maxDimension: 480, quality: 82 });
+    if (buf && buf.length > 0) return buf;
+    throw new Error('无法转换 HEIC 封面图片');
+  }
+
+  try {
+    const inputBuf = await fs.promises.readFile(resolved);
+    const jpeg = await sharp(inputBuf, {
+      failOn: 'none',
+      limitInputPixels: SHARP_MAX_INPUT_PIXELS
+    })
+      .rotate()
+      .resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 82, mozjpeg: true })
+      .toBuffer();
+    if (!jpeg || jpeg.length === 0) {
+      throw new Error('生成封面缩略图失败');
+    }
+    return jpeg;
+  } catch (err) {
+    if (process.platform === 'darwin') {
+      const fallback = await transcodeHeicToJpegBuffer(resolved, { maxDimension: 480, quality: 82 });
+      if (fallback && fallback.length > 0) return fallback;
+    }
+    throw err instanceof Error ? err : new Error('不支持的封面图片格式');
+  }
 }
 
 async function extractPhotoMetadata(
@@ -417,6 +507,88 @@ async function extractVideoMetadata(
   }
 
   return { width, height, durationSec, thumbnailJpeg };
+}
+
+async function extractAudioMetadata(
+  fullPath: string,
+  signal?: AbortSignal
+): Promise<MediaMetadataResult> {
+  let durationSec: number | null = null;
+  const resolvedPath = path.resolve(fullPath);
+
+  if (ffprobeAvailable !== false && !signal?.aborted) {
+    try {
+      const probeJson = await runExecFile(
+        FFPROBE_BIN,
+        [
+          '-v',
+          'error',
+          '-show_entries',
+          'format=duration',
+          '-of',
+          'json',
+          resolvedPath
+        ],
+        signal
+      );
+      ffprobeAvailable = true;
+      const parsed = JSON.parse(probeJson) as {
+        format?: { duration?: string };
+      };
+      if (parsed.format?.duration) {
+        const d = Number(parsed.format.duration);
+        if (Number.isFinite(d) && d >= 0) durationSec = d;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        ffprobeAvailable = false;
+      }
+    }
+  }
+
+  // Best-effort read-only extraction of embedded album/cover artwork (ID3 APIC / MP4 covr / FLAC picture)
+  let thumbnailJpeg: Buffer | null = null;
+  if (ffmpegAvailable !== false && !signal?.aborted) {
+    try {
+      const rawCover = await runExecFileBuffer(
+        FFMPEG_BIN,
+        [
+          '-nostdin',
+          '-v',
+          'error',
+          '-protocol_whitelist',
+          'file',
+          '-i',
+          resolvedPath,
+          '-an',
+          '-vframes',
+          '1',
+          '-vf',
+          "scale='if(gt(iw,ih),min(480,iw),-2)':'if(gt(iw,ih),-2,min(480,ih))'",
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          '-q:v',
+          '4',
+          'pipe:1'
+        ],
+        signal
+      );
+      ffmpegAvailable = true;
+      if (rawCover.length > 0) {
+        thumbnailJpeg = rawCover;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        ffmpegAvailable = false;
+      }
+      // Most audio files without embedded artwork will exit non-zero on -vframes 1; ignore quietly
+      thumbnailJpeg = null;
+    }
+  }
+
+  return { width: null, height: null, durationSec, thumbnailJpeg };
 }
 
 function runExecFile(bin: string, args: string[], signal?: AbortSignal): Promise<string> {

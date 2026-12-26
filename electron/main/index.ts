@@ -38,9 +38,13 @@ import {
 import {
   classifyMediaExt,
   cleanupHeicTempDir,
+  extractMediaMetadata,
+  generateCoverThumbnailJpeg,
   isHeifExt,
+  normalizeCoverImageBufferToJpeg,
   transcodeHeicToJpegBuffer
 } from './scanner/mediaProcessor';
+import { fetchCoverImageFromUrl } from './scanner/coverFetcher';
 import { PlainMediaScanner } from './scanner/plainScanner';
 import { KeyStore } from './security/keyStore';
 import { safeLog } from './security/logger';
@@ -60,7 +64,11 @@ import {
   syncRetainedManifestFile
 } from './storage/retainedManifest';
 import { EncryptedThumbnailStore } from './storage/thumbnailStore';
-import { importFilesIntoVault, listVaultImportDirectories } from './vault/mediaImport';
+import {
+  importFilesIntoVault,
+  listVaultImportDirectories,
+  moveMediaFilesInVault
+} from './vault/mediaImport';
 import {
   executeOffloadQueue,
   getOffloadQueueDetail,
@@ -196,7 +204,21 @@ const MIME_BY_EXT: Record<string, string> = {
   '.mov': 'video/quicktime',
   '.webm': 'video/webm',
   '.mkv': 'video/x-matroska',
-  '.avi': 'video/x-msvideo'
+  '.avi': 'video/x-msvideo',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.wma': 'audio/x-ms-wma',
+  '.aiff': 'audio/aiff',
+  '.aif': 'audio/aiff',
+  '.alac': 'audio/mp4',
+  '.ape': 'audio/x-ape',
+  '.amr': 'audio/amr',
+  '.mka': 'audio/x-matroska'
 };
 
 function resolveAppIconPath(): string | undefined {
@@ -693,6 +715,22 @@ function registerIpcHandlers(): void {
     return result.filePaths;
   });
 
+  ipcMain.handle('dialog:pick-cover-image', async (_evt, title: string): Promise<string | null> => {
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title,
+      properties: ['openFile'],
+      filters: [
+        {
+          name: '图片文件',
+          extensions: ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'gif', 'bmp', 'avif']
+        }
+      ]
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    return result.filePaths[0];
+  });
+
   ipcMain.handle('vault:list-import-dirs', async (_evt, vaultId: string) => {
     return listVaultImportDirectories(db, vaultId);
   });
@@ -701,6 +739,26 @@ function registerIpcHandlers(): void {
     'vault:import-media',
     async (_evt, vaultId: string, sourcePaths: string[], targetSubDir?: string) => {
       return importFilesIntoVault(db, vaultId, sourcePaths, targetSubDir);
+    }
+  );
+
+  ipcMain.handle(
+    'vault:move-media',
+    async (_evt, vaultId: string, mediaIds: string[], targetSubDir?: string) => {
+      const res = await moveMediaFilesInVault(db, vaultId, mediaIds, targetSubDir);
+      if (res.movedCount > 0) {
+        try {
+          syncRetainedManifestFile(db, appDataDir, vaultId);
+        } catch {
+          // non-fatal
+        }
+        try {
+          await syncVaultCipherMappingsFast(db, vaultId);
+        } catch {
+          // non-fatal
+        }
+      }
+      return res;
     }
   );
 
@@ -720,6 +778,20 @@ function registerIpcHandlers(): void {
     }
     const err = await shell.openPath(resolved.fullPath);
     return err === '';
+  });
+
+  ipcMain.handle('shell:open-external-url', async (_evt, rawUrl: string): Promise<boolean> => {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return false;
+      }
+      await shell.openExternal(parsed.toString());
+      return true;
+    } catch {
+      return false;
+    }
   });
 
   ipcMain.handle('shell:reveal-cipher', (_evt, vaultId: string): boolean => {
@@ -770,6 +842,95 @@ function registerIpcHandlers(): void {
   // M2: Favorites, Tags & Duplicates
   ipcMain.handle('media:toggle-favorite', (_evt, mediaId: string) => {
     return db.toggleFavorite(mediaId);
+  });
+
+  ipcMain.handle(
+    'media:update-source-url',
+    async (_evt, mediaId: string, sourceUrl: string | null) => {
+      const trimmed = sourceUrl?.trim() ?? '';
+      if (trimmed.length === 0) {
+        const updated = db.updateMediaSourceUrl(mediaId, null);
+        return { item: updated, coverStatus: 'skipped' as const };
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new Error('请输入有效的 http:// 或 https:// 链接');
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('仅支持 http:// 或 https:// 来源链接');
+      }
+
+      const normalizedUrl = parsed.toString();
+      const updated = db.updateMediaSourceUrl(mediaId, normalizedUrl);
+      if (!updated) {
+        return { item: null, coverStatus: 'skipped' as const };
+      }
+
+      // Respect user-uploaded custom cover; do not overwrite it automatically
+      if (updated.hasCustomThumbnail) {
+        return { item: updated, coverStatus: 'kept_custom' as const };
+      }
+
+      try {
+        const rawCover = await fetchCoverImageFromUrl(normalizedUrl);
+        if (rawCover) {
+          const jpeg = await normalizeCoverImageBufferToJpeg(rawCover);
+          await thumbStore.putAsync(mediaId, jpeg);
+          const withCover = db.setMediaCustomThumbnail(mediaId, true, false);
+          return { item: withCover ?? updated, coverStatus: 'fetched' as const };
+        }
+      } catch {
+        // Non-fatal: URL is still saved even if cover extraction fails
+      }
+      return { item: updated, coverStatus: 'failed' as const };
+    }
+  );
+
+  ipcMain.handle('media:fetch-cover-from-url', async (_evt, mediaId: string) => {
+    const item = db.getMediaItemById(mediaId);
+    if (!item) throw new Error('媒体记录不存在');
+    if (!item.sourceUrl) {
+      throw new Error('尚未填写来源链接，请先添加链接');
+    }
+    try {
+      const rawCover = await fetchCoverImageFromUrl(item.sourceUrl);
+      if (!rawCover) {
+        return { item, coverStatus: 'failed' as const };
+      }
+      const jpeg = await normalizeCoverImageBufferToJpeg(rawCover);
+      await thumbStore.putAsync(mediaId, jpeg);
+      const updated = db.setMediaCustomThumbnail(mediaId, true, false);
+      return { item: updated ?? item, coverStatus: 'fetched' as const };
+    } catch {
+      return { item, coverStatus: 'failed' as const };
+    }
+  });
+
+  ipcMain.handle('media:set-custom-cover', async (_evt, mediaId: string, imagePath: string) => {
+    const item = db.getMediaItemById(mediaId);
+    if (!item) throw new Error('媒体记录不存在');
+    const jpeg = await generateCoverThumbnailJpeg(imagePath);
+    await thumbStore.putAsync(mediaId, jpeg);
+    return db.setMediaCustomThumbnail(mediaId, true, true);
+  });
+
+  ipcMain.handle('media:clear-custom-cover', async (_evt, mediaId: string) => {
+    const item = db.getMediaItemById(mediaId);
+    if (!item) throw new Error('媒体记录不存在');
+    // Try to restore embedded artwork if the vault is unlocked and file is present
+    const resolved = resolveUnlockedMediaPath(item.vaultId, mediaId);
+    if (resolved && item.mediaType === 'audio') {
+      const meta = await extractMediaMetadata(resolved.fullPath, 'audio');
+      if (meta.thumbnailJpeg) {
+        await thumbStore.putAsync(mediaId, meta.thumbnailJpeg);
+        return db.setMediaCustomThumbnail(mediaId, true, false);
+      }
+    }
+    thumbStore.delete(mediaId);
+    return db.setMediaCustomThumbnail(mediaId, false, false);
   });
 
   ipcMain.handle('tags:list', (_evt, vaultId: string) => {
